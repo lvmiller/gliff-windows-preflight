@@ -1,0 +1,451 @@
+name: Windows 0c relocation (disposable toolkit and SSH fixtures)
+
+on:
+  workflow_dispatch: {}
+
+permissions: {}
+
+jobs:
+  relocate:
+    runs-on: windows-2025
+    timeout-minutes: 30
+    defaults:
+      run:
+        shell: msys2 {0}
+    steps:
+      - name: Install discovery tools on the ephemeral runner only
+        uses: msys2/setup-msys2@3c51bf698df1e37b2261f53cb67797b97761185c # v2.34.0
+        with:
+          msystem: UCRT64
+          path-type: strict
+          update: true
+          cache: false
+          install: >-
+            curl
+            mingw-w64-ucrt-x86_64-gcc
+            mingw-w64-ucrt-x86_64-binutils
+            mingw-w64-ucrt-x86_64-pkgconf
+            mingw-w64-ucrt-x86_64-gtk4
+            mingw-w64-ucrt-x86_64-libadwaita
+            mingw-w64-ucrt-x86_64-adwaita-icon-theme
+            mingw-w64-ucrt-x86_64-librsvg
+            mingw-w64-ucrt-x86_64-python-paramiko
+            mingw-w64-ucrt-x86_64-python-psutil
+
+      - name: Verify public SSH input before extraction
+        working-directory: ${{ runner.temp }}
+        run: |
+          set -euo pipefail
+          test "$RUNNER_ARCH/$MSYSTEM" = X64/UCRT64
+          printf 'Discovery (not a release lock): image=%s version=%s\n' "${ImageOS:?}" "${ImageVersion:?}"
+          pacman -Q
+          mkdir relocation-0c
+          cd relocation-0c
+          curl --fail --silent --show-error --location --proto '=https' --proto-redir '=https' --max-time 120 \
+            -o OpenSSH-Win64.zip https://github.com/PowerShell/Win32-OpenSSH/releases/download/10.4.0.0p1-Preview/OpenSSH-Win64.zip
+          printf '%s *OpenSSH-Win64.zip\n' b67ff8becd203502190ec42ac7787c24c2cd3325ed7700485fe7a1c83d2a7957 | sha256sum --check --strict -
+
+      - name: Build a GTK4 and libadwaita relocation demonstrator
+        working-directory: ${{ runner.temp }}
+        run: |
+          set -euo pipefail
+          cd relocation-0c
+          cat > demo.c <<'C'
+          #include <adwaita.h>
+          #include <stdio.h>
+          #define TITLE "Gliff relocation fixture"
+          int native_window_matches(GdkSurface *surface, const char *title);
+
+          int main(int argc, char **argv) {
+              if (argc != 3) return 1;
+              if (!gtk_init_check()) {
+                  fputs("No usable Win32 display on this runner; mapping NOT verified\n", stderr);
+                  return 2;
+              }
+              adw_init();
+              GSettingsSchemaSource *source = g_settings_schema_source_new_from_directory(
+                  g_getenv("GSETTINGS_SCHEMA_DIR"), NULL, FALSE, NULL);
+              GSettingsSchema *schema = source ? g_settings_schema_source_lookup(
+                  source, "org.gtk.gtk4.Settings.FileChooser", FALSE) : NULL;
+              if (!schema || !g_settings_schema_has_key(schema, "sort-directories-first")) return 3;
+              GtkIconTheme *theme = gtk_icon_theme_new();
+              char *icons = g_build_filename(argv[1], "share", "icons", NULL);
+              const char *search[] = {icons, NULL};
+              gtk_icon_theme_set_search_path(theme, search);
+              gtk_icon_theme_set_theme_name(theme, "hicolor");
+              GtkIconPaintable *paint = gtk_icon_theme_lookup_icon(theme, "gliff-relocation", NULL,
+                  48, 1, GTK_TEXT_DIR_LTR, 0);
+              GFile *icon = gtk_icon_paintable_get_file(paint);
+              char *path = g_build_filename(icons, "hicolor", "48x48", "actions", "gliff-relocation.png", NULL);
+              if (!icon || !g_file_equal(icon, g_file_new_for_path(path))) return 4;
+              GdkTexture *texture = gdk_texture_new_from_file(icon, NULL);
+              if (!texture || gdk_texture_get_width(texture) != 48 || gdk_texture_get_height(texture) != 48) return 5;
+
+              GtkWidget *window = adw_window_new(), *box = gtk_box_new(GTK_ORIENTATION_VERTICAL, 4);
+              GtkWidget *label = gtk_label_new("Relocated GTK text"), *image = gtk_image_new_from_paintable(GDK_PAINTABLE(paint));
+              gtk_window_set_title(GTK_WINDOW(window), TITLE);
+              gtk_window_set_default_size(GTK_WINDOW(window), 320, 160);
+              adw_window_set_content(ADW_WINDOW(window), box);
+              gtk_box_append(GTK_BOX(box), label);
+              gtk_box_append(GTK_BOX(box), image);
+              gtk_window_present(GTK_WINDOW(window));
+              gint64 until = g_get_monotonic_time() + 8 * G_TIME_SPAN_SECOND;
+              while (g_get_monotonic_time() < until) {
+                  g_main_context_iteration(NULL, FALSE);
+                  if (gtk_widget_get_mapped(image) && gtk_widget_get_mapped(label) &&
+                      native_window_matches(gtk_native_get_surface(GTK_NATIVE(window)), TITLE)) break;
+                  g_usleep(10000);
+              }
+              if (!gtk_widget_get_mapped(image) || !gtk_widget_get_mapped(label) ||
+                  !native_window_matches(gtk_native_get_surface(GTK_NATIVE(window)), TITLE)) {
+                  fputs("No visible titled Win32 HWND; unattended mapping NOT verified\n", stderr);
+                  return 6;
+              }
+              int width, height;
+              pango_layout_get_pixel_size(gtk_label_get_layout(GTK_LABEL(label)), &width, &height);
+              if (width <= 0 || height <= 0) return 7;
+              printf("MAPPED Win32 title=%s text=%dx%d schema=%s icon=%s (decoded 48x48)\n", TITLE,
+                     width, height, g_settings_schema_get_id(schema), path);
+              fflush(stdout);
+              if (!g_file_set_contents(argv[2], "mapped", -1, NULL)) return 8;
+              // Parent inspects the living process, then releases it; parent enforces timeout.
+              if (getchar() != '\n') return 9;
+              gtk_window_destroy(GTK_WINDOW(window));
+              return 0;
+          }
+          C
+          cat > native.c <<'C'
+          #include <gdk/win32/gdkwin32.h>
+          #include <windows.h>
+          int native_window_matches(GdkSurface *surface, const char *title) {
+              if (!surface || !GDK_IS_WIN32_SURFACE(surface)) return 0;
+              HWND hwnd = gdk_win32_surface_get_handle(surface);
+              WCHAR text[128];
+              if (!IsWindowVisible(hwnd) || !GetWindowTextW(hwnd, text, 128)) return 0;
+              char *utf8 = g_utf16_to_utf8((gunichar2 *)text, -1, NULL, NULL, NULL);
+              int match = g_strcmp0(utf8, title) == 0;
+              g_free(utf8);
+              return match;
+          }
+          C
+          flags=$(pkg-config --cflags --libs gtk4 libadwaita-1)
+          gcc -Wall -Werror demo.c native.c -o demo.exe $flags -luser32
+          # Rasterize an actual Adwaita icon on the builder. The child must resolve the
+          # resulting theme entry and decode its pixels, not accept a fallback icon.
+          svg=$(find /ucrt64/share/icons/Adwaita -name document-open-symbolic.svg -print -quit)
+          test -f "$svg"
+          printf 'Source icon: %s\n' "$svg"
+          rsvg-convert -w 48 -h 48 -o gliff-relocation.png "$svg"
+
+      - name: Archive, extract, test, move the whole bundle, and retest
+        working-directory: ${{ runner.temp }}
+        run: |
+          set -euo pipefail
+          cd relocation-0c
+          cat > relocate.py <<'PY'
+          import contextlib
+          import csv
+          import hashlib
+          import logging
+          import os
+          from pathlib import Path
+          import re
+          import shutil
+          import socket
+          import subprocess as sp
+          import sys
+          import threading
+          import time
+          from zipfile import ZipFile, ZIP_DEFLATED
+
+          PAYLOAD = bytes(range(256)) * 4
+          SSH_HASH = 'b67ff8becd203502190ec42ac7787c24c2cd3325ed7700485fe7a1c83d2a7957'
+
+          def require(condition, message):
+              if not condition:
+                  raise RuntimeError(message)
+
+          def sha(path):
+              with path.open('rb') as f:
+                  return hashlib.file_digest(f, 'sha256').hexdigest()
+
+          def copy(src, dst):
+              dst.parent.mkdir(parents=True, exist_ok=True)
+              shutil.copyfile(src, dst)
+
+          def stage_runtime(exe, directory, prefix, objdump, system):
+              inventory = {p.name.lower(): p for p in prefix.glob('*.dll')}
+              pending, seen = [exe], set()
+              while pending:
+                  file = pending.pop()
+                  if file in seen:
+                      continue
+                  seen.add(file)
+                  copy(file, directory/file.name)
+                  pe = sp.check_output([objdump, '-p', file], timeout=25).decode('ascii', 'replace')
+                  for name in re.findall(r'^\s*DLL Name:\s*(\S+)', pe, re.MULTILINE):
+                      name = name.lower()
+                      if name in inventory:
+                          pending.append(inventory[name])
+                      elif not name.startswith(('api-ms-win-', 'ext-ms-win-')):
+                          require((system/name).is_file(), f'unresolved {file.name} import: {name}')
+              print('PE closure', exe.name, sorted(p.name for p in seen), flush=True)
+
+          def extract_client(asset, dest):
+              dest.mkdir(parents=True)
+              with ZipFile(asset) as z:
+                  for member in ('OpenSSH-Win64/ssh.exe', 'OpenSSH-Win64/libcrypto.dll'):
+                      path = dest/Path(member).name
+                      with z.open(member) as src, path.open('xb') as dst:
+                          shutil.copyfileobj(src, dst)
+                      print(f'Pinned asset member={member} sha256={sha(path)}', flush=True)
+
+          def archive_bundle(work, ucrt, windows):
+              asset = work/'OpenSSH-Win64.zip'
+              require(sha(asset) == SSH_HASH, 'SSH archive digest mismatch')
+              stage = work/'staging'/'Gliff'
+              extract_client(asset, stage/'tools/ssh')
+              tools = ucrt/'bin'
+              stage_runtime(work/'demo.exe', stage/'bin', tools, tools/'objdump.exe', windows/'System32')
+              schemas = Path('share/glib-2.0/schemas')
+              (stage/schemas).mkdir(parents=True)
+              sp.run([tools/'glib-compile-schemas.exe', '--strict', '--targetdir', stage/schemas, ucrt/schemas], check=True, timeout=30)
+              icons = Path('share/icons/hicolor')
+              copy(ucrt/icons/'index.theme', stage/icons/'index.theme')
+              copy(work/'gliff-relocation.png', stage/icons/'48x48/actions/gliff-relocation.png')
+              archive = work/'fixture.zip'
+              with ZipFile(archive, 'x', ZIP_DEFLATED) as z:
+                  for p in sorted(stage.rglob('*')):
+                      if p.is_file():
+                          z.write(p, p.relative_to(stage.parent).as_posix())
+              # Keys are generated only after extraction. Remove the builder's staged copy.
+              shutil.rmtree(stage.parent)
+              print(f'Disposable ZIP sha256={sha(archive)}; vendor input sha256={SSH_HASH}', flush=True)
+              return archive
+
+          def child_env(root, private, windows):
+              # Allowlist, not a modified builder environment. Never add System32/OpenSSH or UCRT64.
+              env = {k: os.environ[k] for k in ('SYSTEMROOT', 'SYSTEMDRIVE', 'WINDIR', 'COMPUTERNAME', 'USERNAME')}
+              env.update(PATH=str(windows/'System32')+';'+str(windows), HOME=str(private), USERPROFILE=str(private),
+                         APPDATA=str(private), LOCALAPPDATA=str(private), TEMP=str(private), TMP=str(private),
+                         GTK_A11Y='none', GDK_BACKEND='win32', GSK_RENDERER='cairo', GSETTINGS_BACKEND='memory',
+                         XDG_DATA_DIRS=str(root/'share'), XDG_CACHE_HOME=str(private),
+                         GSETTINGS_SCHEMA_DIR=str(root/'share/glib-2.0/schemas'))
+              return env
+
+          def verify_origins(expected, actual, dlls, windows, required):
+              require(expected.resolve() == actual.resolve(), f'wrong live executable: {actual}')
+              shipped = {p.name.lower() for p in expected.parent.glob('*.dll')}
+              local = set()
+              for p in dlls:
+                  p = p.resolve()
+                  if p.parent == expected.parent:
+                      local.add(p.name.lower())
+                  else:
+                      require(p.name.lower() not in shipped and p.is_relative_to(windows), f'unexpected DLL origin: {p}')
+              require(required <= local, f'missing loaded bundle DLLs: {sorted(required-local)}')
+
+          def inspect(proc, expected, windows, required):
+              import psutil
+              live = psutil.Process(proc.pid)
+              actual = Path(live.exe())
+              dlls = {Path(m.path) for m in live.memory_maps() if m.path.lower().endswith('.dll')}
+              verify_origins(expected, actual, dlls, windows, required)
+              print(f'Live pid={proc.pid} exe={actual} exe_sha256={sha(expected)}', flush=True)
+              for p in sorted(dlls):
+                  if p.parent == expected.parent:
+                      print(f'  loaded={p}', flush=True)
+
+          @contextlib.contextmanager
+          def child(args, cwd, env):
+              proc = sp.Popen(args, cwd=cwd, env=env, stdin=sp.PIPE, stdout=sp.PIPE, stderr=sp.PIPE)
+              try:
+                  yield proc
+              finally:
+                  if proc.poll() is None:
+                      proc.kill()
+                  proc.wait(timeout=5)
+                  for pipe in (proc.stdin, proc.stdout, proc.stderr):
+                      if pipe:
+                          pipe.close()
+
+          def gtk(root, cwd, private, windows):
+              ready = private/'gtk-ready'
+              ready.unlink(missing_ok=True)
+              exe = root/'bin/demo.exe'
+              with child([exe, root, ready], cwd, child_env(root, private, windows)) as proc:
+                  until = time.monotonic()+18
+                  while not ready.exists() and proc.poll() is None and time.monotonic() < until:
+                      time.sleep(0.05)
+                  if not ready.exists():
+                      if proc.poll() is not None:
+                          _, err = proc.communicate(timeout=2)
+                          print(err.decode(errors='replace')[-2000:], flush=True)
+                      raise RuntimeError(f'GTK schema/icon/window readiness not established (exit={proc.poll()}); no visual pass')
+                  required = set()
+                  for prefix in ('libgtk-4-', 'libadwaita-1-'):
+                      dll, = exe.parent.glob(prefix+'*.dll')
+                      required.add(dll.name.lower())
+                  inspect(proc, exe, windows, required)
+                  out, err = proc.communicate(b'\n', timeout=5)
+                  require(proc.returncode == 0 and b'MAPPED Win32 title=Gliff relocation fixture' in out, 'GTK evidence incomplete')
+                  print(out.decode(errors='replace').strip(), flush=True)
+
+          def verify_rejection(kind, rc, stderr, attempts):
+              msg = stderr.lower()
+              specific = b'host identification has changed' if kind == 'changed' else b'host key is known for'
+              require(rc == 255 and specific in msg and b'host key verification failed' in msg and attempts == 0,
+                      f'{kind}: not a verified pre-auth host-key refusal (exit={rc}, auth_attempts={attempts})')
+
+          def identity(private, windows):
+              import paramiko
+              sys32 = windows/'System32'
+              # Limit the generated identity to the current runner SID; no account or machine ACL changes.
+              who = sp.check_output([sys32/'whoami.exe', '/user', '/fo', 'csv', '/nh'], timeout=5).decode(errors='replace')
+              _, sid = next(csv.reader(who.splitlines()))
+              require(re.fullmatch(r'S-1-[0-9-]+', sid), 'runner SID unavailable')
+              path = private/'identity'
+              path.touch(exist_ok=False)
+              sp.run([sys32/'icacls.exe', path, '/inheritance:r', '/grant:r', '*'+sid+':F'], stdout=sp.DEVNULL, check=True, timeout=8)
+              key = paramiko.RSAKey.generate(2048)
+              key.write_private_key_file(str(path))
+              return key, path
+
+          def ssh_case(root, cwd, private, windows, listener, hostkey, user, identity_file, trust_hash, kind):
+              import paramiko
+              class Echo(paramiko.ServerInterface):
+                  def __init__(self):
+                      self.attempts = 0
+                      self.exec_seen = threading.Event()
+                  def get_allowed_auths(self, username):
+                      return 'publickey'
+                  def check_auth_publickey(self, username, key):
+                      self.attempts += 1
+                      return paramiko.AUTH_SUCCESSFUL if username == 'fixture' and key == user else paramiko.AUTH_FAILED
+                  def check_channel_request(self, kind, chanid):
+                      return paramiko.OPEN_SUCCEEDED if kind == 'session' else paramiko.OPEN_FAILED_ADMINISTRATIVELY_PROHIBITED
+                  def check_channel_exec_request(self, channel, command):
+                      if command != b'binary-echo':
+                          return False
+                      self.exec_seen.set()
+                      return True
+
+              exe = root/'tools/ssh/ssh.exe'
+              config, trust = root/'data/ssh/config', root/'data/ssh/known_hosts'
+              require(sha(trust) == trust_hash, 'trust changed before connect')
+              opts = ['BatchMode=yes', 'IdentitiesOnly=yes', 'IdentityAgent=none', 'ClearAllForwardings=yes',
+                      'ForwardAgent=no', 'StrictHostKeyChecking=yes', 'UpdateHostKeys=no', 'GlobalKnownHostsFile=none',
+                      f'UserKnownHostsFile="{trust.as_posix()}"', 'ConnectTimeout=10', 'ConnectionAttempts=1',
+                      'PreferredAuthentications=publickey']
+              if kind == 'unknown':
+                  opts.append('HostKeyAlias=never-enrolled-fixture')
+              args = [exe, '-F', config, '-T', '-x', '-i', identity_file, '-p', str(listener.getsockname()[1]), '-l', 'fixture']
+              for option in opts:
+                  args.extend(['-o', option])
+              args.extend(['--', '127.0.0.1', 'binary-echo'])
+              with child(args, cwd, child_env(root, private, windows)) as proc:
+                  conn, peer = listener.accept()
+                  with conn, paramiko.Transport(conn) as transport:
+                      require(peer[0] == '127.0.0.1', 'non-loopback peer')
+                      gate = Echo()
+                      transport.add_server_key(hostkey)
+                      transport.start_server(event=threading.Event(), server=gate)
+                      if kind == 'trusted':
+                          channel = transport.accept(14)
+                          require(channel is not None and gate.exec_seen.wait(5) and gate.attempts > 0, 'missing authenticated fixed exec')
+                          with channel:
+                              channel.settimeout(6)
+                              inspect(proc, exe, windows, {p.name.lower() for p in exe.parent.glob('*.dll')})
+                              # One KiB fits the fresh anonymous pipe. No PTY or text conversions.
+                              proc.stdin.write(PAYLOAD)
+                              proc.stdin.close()
+                              proc.stdin = None
+                              received = bytearray()
+                              deadline = time.monotonic()+8
+                              while len(received) <= len(PAYLOAD) and time.monotonic() < deadline:
+                                  part = channel.recv(2048)
+                                  if not part:
+                                      break
+                                  received.extend(part)
+                              require(received == PAYLOAD, 'binary input differs')
+                              channel.sendall(bytes(received))
+                              channel.send_exit_status(0)
+                              channel.shutdown_write()
+                          out, err = proc.communicate(timeout=10)
+                          require(proc.returncode == 0 and out == PAYLOAD, f'binary echo differs (exit={proc.returncode})')
+                          print(f'Authenticated binary echo: bytes={len(out)} sha256={hashlib.sha256(out).hexdigest()}', flush=True)
+                      else:
+                          out, err = proc.communicate(timeout=15)
+                          verify_rejection(kind, proc.returncode, err, gate.attempts)
+                          require(not out and not gate.exec_seen.is_set(), 'unexpected command output on rejected host')
+                          print(f'{kind} host rejected before authentication: exe={exe} exit={proc.returncode}', flush=True)
+              require(sha(trust) == trust_hash, 'SSH changed seeded trust')
+              print(f'Trust unchanged: {trust} sha256={trust_hash}', flush=True)
+
+          def ssh_fixture(stack, first, private, windows):
+              import paramiko
+              listener = stack.enter_context(socket.socket(socket.AF_INET, socket.SOCK_STREAM))
+              listener.bind(('127.0.0.1', 0))
+              listener.listen(1)
+              listener.settimeout(14)
+              port = listener.getsockname()[1]
+              user, keyfile = identity(private, windows)
+              host, changed = (paramiko.RSAKey.generate(2048) for _ in range(2))
+              data = first/'data/ssh'
+              data.mkdir(parents=True)
+              (data/'config').write_bytes(b'')
+              trust = data/'known_hosts'
+              trust.write_text(f'[127.0.0.1]:{port} {host.get_name()} {host.get_base64()}\n', encoding='ascii', newline='\n')
+              trust_hash = sha(trust)
+              print(f'Fixture endpoint=127.0.0.1:{port} seeded trust sha256={trust_hash}', flush=True)
+              def run(root, cwd, kind):
+                  ssh_case(root, cwd, private, windows, listener, changed if kind == 'changed' else host,
+                           user, keyfile, trust_hash, kind)
+              return run
+
+          def main():
+              logging.getLogger('paramiko').setLevel(logging.CRITICAL)
+              work = Path.cwd().resolve()
+              windows = Path(os.environ['WINDIR']).resolve()
+              archive = archive_bundle(work, Path(sys.argv[1]), windows)
+              first, second = work/'First extracted path'/'Gliff', work/'Different moved path'/'Gliff'
+              private, cwd = work/'fixture state', work/'unrelated empty cwd'
+              cwd.mkdir()
+              private.mkdir()
+              with ZipFile(archive) as z:
+                  z.extractall(first.parent)
+              require(not (first/'data').exists(), 'state present at extraction')
+              failures = []
+              def check(label, run):
+                  try:
+                      result = run()
+                      print('PASS', label, flush=True)
+                      return result
+                  except Exception as exc:
+                      failures.append(label)
+                      print(f'FAIL {label}: {type(exc).__name__}: {exc}', flush=True)
+
+              try:
+                  with contextlib.ExitStack() as stack:
+                      ssh = check('SSH fixture setup', lambda: ssh_fixture(stack, first, private, windows))
+                      print(f'Child cwd={cwd} PATH={child_env(first, private, windows)["PATH"]}', flush=True)
+                      for phase, root in [('before', first), ('after', second)]:
+                          if phase == 'after':
+                              second.parent.mkdir()
+                              first.rename(second)
+                              require(not first.exists() and second.is_dir(), 'whole-bundle move not established')
+                              print(f'Moved {first} -> {second}; original absent', flush=True)
+                          check(phase+' GTK', lambda: gtk(root, cwd, private, windows))
+                          if ssh is None:
+                              continue  # Setup failure is recorded; both GTK phases still run.
+                          for kind in (['trusted'] if phase == 'before' else ['trusted', 'unknown', 'changed']):
+                              check(phase+' SSH '+kind, lambda: ssh(root, cwd, kind))
+              finally:
+                  shutil.rmtree(private)
+              require(not failures, f'failed relocation checks: {failures}')
+              print('WINDOWS 0C RELOCATION PASS (hosted feasibility only; no human visual or Win11 acceptance claim)')
+
+          if __name__ == '__main__':
+              main()
+          PY
+          PYTHONUTF8=1 /ucrt64/bin/python -u relocate.py "$(cygpath -aw /ucrt64)"
