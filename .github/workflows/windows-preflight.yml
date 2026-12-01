@@ -1,0 +1,106 @@
+name: Windows 0b preflight (upstream codec only)
+
+on:
+  workflow_dispatch: {}
+
+permissions: {}
+
+jobs:
+  native-codec:
+    runs-on: windows-2025
+    timeout-minutes: 30
+    defaults:
+      run:
+        shell: msys2 {0}
+    env:
+      CARGO_NET_RETRY: '0'
+      CARGO_TERM_COLOR: never
+      GIT_TERMINAL_PROMPT: '0'
+    steps:
+      - name: Set up native UCRT64 discovery packages (not a release lock)
+        uses: msys2/setup-msys2@3c51bf698df1e37b2261f53cb67797b97761185c # v2.34.0
+        with:
+          msystem: UCRT64
+          path-type: strict
+          cache: false
+          update: true
+          install: >-
+            git
+            mingw-w64-ucrt-x86_64-rust
+            mingw-w64-ucrt-x86_64-gcc
+            mingw-w64-ucrt-x86_64-binutils
+            mingw-w64-ucrt-x86_64-pkgconf
+            mingw-w64-ucrt-x86_64-glib2
+            mingw-w64-ucrt-x86_64-gtk4
+            mingw-w64-ucrt-x86_64-libadwaita
+            mingw-w64-ucrt-x86_64-nasm
+
+      - name: Verify tool origins and record resolved versions
+        run: |
+          set -euo pipefail
+          printf 'Discovery only, not a release lock: image=%s version=%s arch=%s MSYSTEM=%s\n' \
+            "${ImageOS:?}" "${ImageVersion:?}" "$RUNNER_ARCH" "$MSYSTEM"
+          test "$MSYSTEM" = UCRT64
+          test "$RUNNER_ARCH" = X64
+          pacman -Q
+          pacman-conf SigLevel
+          for tool in cargo rustc gcc g++ ar windres objdump pkg-config glib-compile-schemas nasm; do
+            path=$(command -v "$tool")
+            printf '%s=%s\n' "$tool" "$path"
+            [[ $path == /ucrt64/bin/* ]]
+          done
+          [[ $(command -v git) == /usr/bin/git* ]]
+          test "$(gcc -dumpmachine)" = x86_64-w64-mingw32
+          rust=$(rustc -vV)
+          printf '%s\n' "$rust"
+          grep -Fxq 'host: x86_64-pc-windows-gnu' <<<"$rust"
+          cargo -V
+          pkg-config --modversion gtk4 libadwaita-1
+          pkg-config --atleast-version=4.14 gtk4
+          pkg-config --atleast-version=1.5 libadwaita-1
+
+      - name: Check out the pinned public gliff 0.4.3 source, not the dispatch repository
+        working-directory: ${{ runner.temp }}
+        run: |
+          set -euo pipefail
+          pin=9d93732ae3fd4319e071feeecf38ab2cfc19edfc
+          mkdir gliff-0b
+          cd gliff-0b
+          git init --quiet
+          git config --local core.autocrlf false
+          git config --local core.eol lf
+          git -c credential.helper= fetch --no-tags --depth=1 https://github.com/omacom/gliff.git "$pin"
+          git checkout --quiet --detach FETCH_HEAD
+          head=$(git rev-parse HEAD)
+          printf 'Upstream HEAD=%s\n' "$head"
+          test "$head" = "$pin"
+          printf '%s *Cargo.lock\n' 066f53c5e14a73453519af6a39ccb666e289e06ca9c12a043c5e52af5002e4d9 | sha256sum --check --strict -
+
+      - name: Link and load GTK and libadwaita (no display or relocation test)
+        working-directory: ${{ runner.temp }}
+        run: |
+          set -euo pipefail
+          cat > gliff-abi.c <<'C'
+          #include <stdio.h>
+          #include <gtk/gtk.h>
+          #include <adwaita.h>
+          int main(void) {
+              unsigned gtk = gtk_get_major_version(), gtk_minor = gtk_get_minor_version();
+              unsigned adw = adw_get_major_version(), adw_minor = adw_get_minor_version();
+              printf("Loaded GTK %u.%u and libadwaita %u.%u\n", gtk, gtk_minor, adw, adw_minor);
+              return !(gtk == 4 && gtk_minor >= 14 && adw == 1 && adw_minor >= 5);
+          }
+          C
+          flags=$(pkg-config --cflags --libs gtk4 libadwaita-1)
+          gcc gliff-abi.c -o gliff-abi.exe $flags
+          ./gliff-abi.exe
+
+      - name: Test the unchanged software codec
+        id: codec
+        working-directory: ${{ runner.temp }}/gliff-0b
+        run: |
+          set -euo pipefail
+          cargo test --locked -p gliff-sw 2>&1 | sed 's/\r$//' | tee codec-test.log
+          grep -Fxq 'test tests::single420_roundtrip_is_high_quality ... ok' codec-test.log
+          grep -Eq '^test result: ok\. [1-9][0-9]* passed; 0 failed;' codec-test.log
+          echo 'WINDOWS 0B PREFLIGHT PASS'
