@@ -64,7 +64,8 @@ jobs:
               'region-overlap system-dir region-limit region-path native-pid native-base native-size '
               'native-state native-kind native-protect native-allocation native-prefix native-name '
               'native-query native-map-name native-disk-name native-abi child-exit snapshot maps '
-              'inspect native-api image-page image-owner image-identity image-extent image-post image-tail').split())
+              'inspect native-api image-page image-owner image-identity image-extent image-post image-tail '
+              'image-order image-limit image-reuse').split())
           NAMES = {'d3dscache.dll','libcrypto.dll','libgtk-4-1.dll','libadwaita-1-0.dll','ssh.exe','demo.exe'}
           PERMS = {'r','rw','wc','x','xr','xrw','xwc','?','-',''}
           FIELDS = frozenset(('class name base size size_ok overlap perms count missing loader_base loaded_class '
@@ -241,119 +242,137 @@ jobs:
               guard(C.sizeof(r)==32 and query(h,addr,0,C.byref(r),32,C.byref(n)) and n.value==32,'image-extent')
               return r.base,r.protect,r.flags,r.size
 
-          def image_region(proc,addr,p,e,modules,f,page=None):
-              base = e.allocation_base
-              span,state,prot = (16384,8192,0) if page else (4096,4096,32)
-              guard((e.pid,e.base,e.size,e.state,e.kind,e.protect,e.allocation)==
-                    (proc.pid,addr,span,state,0x1000000,prot,128),'image-tail' if page else 'image-page')
-              def owners(snapshot):
-                  return [m for m in snapshot if m[0]==base or m[2]==p]
-              pre = owners(modules)
-              f.update(owner_count=len(pre),base_match=any(b==base for b,_,_ in pre))
-              guard(len(pre)==1 and pre[0][0]==base and pre[0][2]==p and
-                    0<base<base+pre[0][1]<=addr,'image-owner')
-              b,prot,flags,size = image_extent(proc,addr)
-              f.update(extent_base=b,extent_size=size,extent_flags=flags,extent_protect=prot,gap=addr-base-pre[0][1])
-              guard((b,prot,flags)==(base,128,4) and addr+span<=b+size<=2**64,'image-extent')
-              a = mapped_evidence(proc,base,p)
-              s = p.stat()
-              f['same_id'] = s.st_ino!=0 and (s.st_dev,s.st_ino)==e.file_id==a.file_id
-              names = [n.casefold() for x in (a,e) for n in (x.mapped_nt,x.file_nt)]
-              guard((a.pid,a.base,a.allocation_base,a.kind,a.allocation,a.state)==
-                    (proc.pid,base,base,0x1000000,128,4096) and f['same_id'] and
-                    names[0].startswith('\\device\\') and len(set(names))==1,'image-identity')
-              guard(proc.poll() is None,'child-exit')
-              post = loader_images(proc.pid)
-              after = owners(post)
-              f['post_count'] = len(after)
-              lo = addr-4096 if page else addr
-              guard(pre==after and not any(lo<b+n and b<addr+span for b,n,_ in post) and proc.poll() is None,'image-post')
-              proof = pre[0],e.file_id,names[0],b+size
-              guard(not page or (page==proof and addr+span==b+size),'image-tail')
-              tag = 'terminal image reservation' if page else 'auxiliary image page'
-              print(f'{tag}: pid={proc.pid} base={base} region={addr} extent={size} gap={f["gap"]}',flush=True)
-              return proof
+          def stable(snapshot, proofs):
+            for owner,_,_,end in proofs:
+              base,_,path = owner
+              guard([m for m in snapshot if m[2]==path or base<m[0]+m[1] and m[0]<end]==[owner],
+                 'image-post',base=base)
+
+          def image_region(proc,addr,p,e,modules,f,done,page=None):
+            base = e.allocation_base
+            span,state,prot = (16384,8192,0) if page else (4096,4096,32)
+            guard((e.pid,e.base,e.size,e.state,e.kind,e.protect,e.allocation)==
+               (proc.pid,addr,span,state,0x1000000,prot,128),'image-tail' if page else 'image-page')
+            def owners(snapshot):
+              return [m for m in snapshot if m[0]==base or m[2]==p]
+            pre = owners(modules)
+            f.update(owner_count=len(pre),base_match=any(b==base for b,_,_ in pre))
+            guard(len(pre)==1 and pre[0][0]==base and pre[0][2]==p and
+               0<base<base+pre[0][1]<=addr,'image-owner')
+            b,prot,flags,size = image_extent(proc,addr)
+            f.update(extent_base=b,extent_size=size,extent_flags=flags,extent_protect=prot,gap=addr-base-pre[0][1])
+            guard((b,prot,flags)==(base,128,4) and addr+span<=b+size<=2**64,'image-extent')
+            a = mapped_evidence(proc,base,p)
+            s = p.stat()
+            f['same_id'] = s.st_ino!=0 and (s.st_dev,s.st_ino)==e.file_id==a.file_id
+            names = [n.casefold() for x in (a,e) for n in (x.mapped_nt,x.file_nt)]
+            guard((a.pid,a.base,a.allocation_base,a.kind,a.allocation,a.state)==
+               (proc.pid,base,base,0x1000000,128,4096) and f['same_id'] and
+               names[0].startswith('\\device\\') and len(set(names))==1,'image-identity')
+            guard(proc.poll() is None,'child-exit')
+            post = loader_images(proc.pid)
+            f['post_count'] = len(owners(post))
+            proof = pre[0],e.file_id,names[0],b+size
+            stable(modules,[proof])
+            stable(post,(*done,proof))
+            guard(proc.poll() is None,'child-exit')
+            guard(not page or (page==proof and addr+span==b+size),'image-tail')
+            guard(all(q[1]!=proof[1] and q[2]!=proof[2] for q in done),'image-reuse')
+            tag = 'terminal image reservation' if page else 'auxiliary image page'
+            print(f'{tag}: pid={proc.pid} base={base} region={addr} extent={size} gap={f["gap"]}',flush=True)
+            return proof
 
           def loader_maps(proc, rows, modules, expected, windows, original, records, required):
-              def bundle(directory):
-                  return directory.parent if directory.name == 'bin' else directory.parents[1]
-              root, old = bundle(expected.parent), bundle(original)
-              count = 0
-              page, pending = None, 0
-              system32 = shipped = None
-              def eligible(path):
-                  nonlocal system32, shipped
-                  if system32 is None:
-                      system32 = native_system32()
-                      guard(system32 == (windows/'System32').resolve(strict=True), 'system-dir')
-                      shipped = {p.name.casefold() for p in root.rglob('*') if p.suffix.casefold() == '.dll'}
-                      from zipfile import ZipFile
-                      with ZipFile(root.parent.parent/'fixture.zip') as archive:
-                          shipped.update(Path(i.filename).name.casefold() for i in archive.infolist()
-                                         if i.filename.casefold().endswith('.dll'))
-                      shipped.update(n.casefold() for n in (*records, *required))
-                  lexical = PureWindowsPath(path)
-                  return (path.is_absolute() and lexical.is_relative_to(PureWindowsPath(system32)) and
-                          not any(lexical.is_relative_to(PureWindowsPath(d)) for d in (root, old)) and
-                          path.name.casefold() not in shipped and path.is_file() and path.resolve(strict=True) == path)
-              for row in rows:
-                  path = Path(row.path)
-                  if pending:
-                      guard(path==page[0][2] and int(row.addr,16)==pending and row.perms=='?' and
-                            row.rss==16384 and pending+16384==page[-1] and
-                            not any(pending<b+n and b<pending+16384 for b,n,_ in modules),'image-tail',base=pending)
-                  elif page:
-                      guard(int(row.addr,16)>=page[-1],'image-tail')
-                  if path.suffix.casefold() != '.dll':
+            def bundle(directory):
+              return directory.parent if directory.name == 'bin' else directory.parents[1]
+            root, old = bundle(expected.parent), bundle(original)
+            count = pending = end = 0
+            page, done = None, []
+            system32 = shipped = None
+            def eligible(path):
+              nonlocal system32, shipped
+              if system32 is None:
+                system32 = native_system32()
+                guard(system32 == (windows/'System32').resolve(strict=True), 'system-dir')
+                shipped = {p.name.casefold() for p in root.rglob('*') if p.suffix.casefold() == '.dll'}
+                from zipfile import ZipFile
+                with ZipFile(root.parent.parent/'fixture.zip') as archive:
+                  shipped.update(Path(i.filename).name.casefold() for i in archive.infolist()
+                         if i.filename.casefold().endswith('.dll'))
+                shipped.update(n.casefold() for n in (*records, *required))
+              lexical = PureWindowsPath(path)
+              return (path.is_absolute() and lexical.is_relative_to(PureWindowsPath(system32)) and
+                  not any(lexical.is_relative_to(PureWindowsPath(d)) for d in (root, old)) and
+                  path.name.casefold() not in shipped and path.is_file() and path.resolve(strict=True) == path)
+            for row in rows:
+              path = Path(row.path)
+              if pending:
+                guard(path==page[0][2] and int(row.addr,16)==pending and row.perms=='?' and
+                   row.rss==16384 and pending+16384==page[-1] and
+                   not any(pending<b+n and b<pending+16384 for b,n,_ in modules),'image-tail',base=pending)
+              elif end:
+                guard(int(row.addr,16)>=end,'image-tail',base=end)
+              if path.suffix.casefold() != '.dll':
+                continue
+              addr = int(row.addr, 16)
+              if any(b <= addr < b+length for b,length,_ in modules):
+                yield addr, path
+                continue
+              size = row.rss
+              overlap = any(addr < b+length and b < addr+size for b,length,_ in modules)
+              valid_size = 0 < size <= 2**64-addr
+              facts = dict(base=addr, size=size, size_ok=valid_size, overlap=overlap,
+                    perms=row.perms if row.perms in PERMS else 'other', **label(path,expected.parent,windows))
+              code = ('region-perms' if row.perms != 'r' else 'region-address' if addr <= 0 else
+                  'region-size' if not valid_size else 'region-overlap' if overlap else None)
+              if code:
+                try:
+                  if 0 < addr < 2**64 and eligible(path):
+                    e = observe_native(proc,addr,path,facts)
+                    if pending or (row.perms=='xr' and size==4096 and addr%4096==0 and valid_size and not overlap):
+                      if pending:
+                        image_region(proc,addr,path,e,modules,facts,done,page)
+                      else:
+                        facts['count'] = len(done)
+                        guard(len(done)<128,'image-limit')
+                        guard(e.allocation_base>=end,'image-order')
+                        page = image_region(proc,addr,path,e,modules,facts,done)
+                        pending = addr+4096
+                        if pending<page[-1]: continue
+                      done.append(page)
+                      end,page,pending = page[-1],None,0
                       continue
-                  addr = int(row.addr, 16)
-                  if any(b <= addr < b+length for b,length,_ in modules):
-                      yield addr, path
-                      continue
-                  size = row.rss
-                  overlap = any(addr < b+length and b < addr+size for b,length,_ in modules)
-                  valid_size = 0 < size <= 2**64-addr
-                  facts = dict(base=addr, size=size, size_ok=valid_size, overlap=overlap,
-                               perms=row.perms if row.perms in PERMS else 'other', **label(path,expected.parent,windows))
-                  code = ('region-perms' if row.perms != 'r' else 'region-address' if addr <= 0 else
-                          'region-size' if not valid_size else 'region-overlap' if overlap else None)
-                  if code:
-                      try:
-                          if 0 < addr < 2**64 and eligible(path):
-                              e = observe_native(proc,addr,path,facts)
-                              if not page and row.perms=='xr' and size==4096 and addr%4096==0 and valid_size and not overlap:
-                                  page = image_region(proc,addr,path,e,modules,facts)
-                                  pending = addr+4096 if addr+4096<page[-1] else 0
-                                  continue
-                              if pending:
-                                  image_region(proc,addr,path,e,modules,facts,page)
-                                  pending = 0
-                                  continue
-                      except Exception as exc:
-                          facts['observation_complete'] = False
-                          if isinstance(exc,OriginFault): facts['observation_code'] = exc.code
-                      raise OriginFault(code, **facts)
-                  count += 1
-                  guard(count <= 256, 'region-limit', **facts)
-                  guard(eligible(path), 'region-path', **facts)
-                  try:
-                      e = mapped_evidence(proc, addr, path)
-                  except OSError:
-                      raise OriginIO(OriginFault('native-api', **facts)) from None
-                  except OriginFault as exc:
-                      exc.facts.update(facts)
-                      raise
-                  facts.update(native_base=e.base, native_size=e.size, state=e.state, kind=e.kind,
-                               protect=e.protect, allocation=e.allocation, allocation_base=getattr(e,'allocation_base',None),
-                               name_match=e.mapped_nt.casefold()==e.file_nt.casefold())
-                  for field, want in [('pid',proc.pid),('base',addr),('size',size),('state',0x1000),
-                                      ('kind',0x40000),('protect',2),('allocation',2)]:
-                      guard(getattr(e,field)==want, 'native-'+field, observed=getattr(e,field), **facts)
-                  guard(e.mapped_nt.casefold().startswith('\\device\\'), 'native-prefix', **facts)
-                  guard(e.mapped_nt.casefold()==e.file_nt.casefold(), 'native-name', **facts)
-                  print(f'non-executable system-file mapping: pid={proc.pid} region={addr:#x} bytes={size} '
-                        f'MEM_MAPPED PAGE_READONLY class=system name={facts["name"]}', flush=True)
-              guard(not pending,'image-tail',base=pending)
+                except Exception as exc:
+                  facts['observation_complete'] = False
+                  if isinstance(exc,OriginFault): facts['observation_code'] = exc.code
+                raise OriginFault(code, **facts)
+              count += 1
+              guard(count <= 256, 'region-limit', **facts)
+              guard(eligible(path), 'region-path', **facts)
+              try:
+                e = mapped_evidence(proc, addr, path)
+              except OSError:
+                raise OriginIO(OriginFault('native-api', **facts)) from None
+              except OriginFault as exc:
+                exc.facts.update(facts)
+                raise
+              facts.update(native_base=e.base, native_size=e.size, state=e.state, kind=e.kind,
+                    protect=e.protect, allocation=e.allocation, allocation_base=getattr(e,'allocation_base',None),
+                    name_match=e.mapped_nt.casefold()==e.file_nt.casefold())
+              for field, want in [('pid',proc.pid),('base',addr),('size',size),('state',0x1000),
+                        ('kind',0x40000),('protect',2),('allocation',2)]:
+                guard(getattr(e,field)==want, 'native-'+field, observed=getattr(e,field), **facts)
+              guard(e.mapped_nt.casefold().startswith('\\device\\'), 'native-prefix', **facts)
+              guard(e.mapped_nt.casefold()==e.file_nt.casefold(), 'native-name', **facts)
+              print(f'non-executable system-file mapping: pid={proc.pid} region={addr:#x} bytes={size} '
+                 f'MEM_MAPPED PAGE_READONLY class=system name={facts["name"]}', flush=True)
+            guard(not pending,'image-tail',base=pending)
+            if len(done)>1:
+              guard(proc.poll() is None,'child-exit')
+              stable(loader_images(proc.pid),done)
+              for owner,file_id,_,_ in done:
+                stat = owner[2].stat()
+                guard(eligible(owner[2]) and (stat.st_dev,stat.st_ino)==file_id,'image-identity',base=owner[0])
 
           def inspect(proc, expected, windows, required, original, records):
               import psutil
