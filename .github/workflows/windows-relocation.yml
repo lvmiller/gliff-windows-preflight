@@ -66,12 +66,13 @@ jobs:
               'region-overlap system-dir region-limit region-path native-pid native-base native-size '
               'native-state native-kind native-protect native-allocation native-prefix native-name '
               'native-query native-map-name native-disk-name native-abi child-exit snapshot maps '
-              'inspect native-api').split())
+              'inspect native-api image-page image-owner image-identity image-extent image-post').split())
           NAMES = {'d3dscache.dll','libcrypto.dll','libgtk-4-1.dll','libadwaita-1-0.dll','ssh.exe','demo.exe'}
           PERMS = {'r','rw','wc','x','xr','xrw','xwc','?','-',''}
           FIELDS = frozenset(('class name base size size_ok overlap perms count missing loader_base loaded_class '
               'windows_spelling_equal observed before after observation_complete observation_code '
-              'state kind protect allocation allocation_base native_base native_size name_match').split())
+              'state kind protect allocation allocation_base native_base native_size name_match owner_count '
+              'base_match extent_base extent_size extent_flags extent_protect gap same_id post_count').split())
 
           class OriginFault(RuntimeError):
               def __init__(self, code, **facts):
@@ -187,7 +188,8 @@ jobs:
                       raise OriginFault('missing-map', base=b, size=size, **label(p,directory,windows))
 
           def kernel_api(name, result, *args):
-              fn = getattr(C.WinDLL('kernel32', use_last_error=True), name)
+              dll = 'api-ms-win-core-memory-l1-1-4' if name=='QueryVirtualMemoryInformation' else 'kernel32'
+              fn = getattr(C.WinDLL(dll, use_last_error=True), name)
               fn.argtypes, fn.restype = args, result
               return fn
 
@@ -228,14 +230,54 @@ jobs:
               final_name = kernel_api('GetFinalPathNameByHandleW', W.DWORD, W.HANDLE, W.LPWSTR, W.DWORD, W.DWORD)
               with path.open('rb') as f:
                   n = final_name(msvcrt.get_osfhandle(f.fileno()), buf, len(buf), 2)  # VOLUME_NAME_NT
+                  if r.allocation_base: stat = os.fstat(f.fileno())
               guard(0 < n < len(buf), 'native-disk-name', **detail)
               detail['name_match'] = mapped_nt.casefold()==buf.value.casefold()
               e = SimpleNamespace(pid=pid, base=r.base, size=r.size, state=r.state, allocation=r.allocation,
                                   protect=r.protect, kind=r.kind, mapped_nt=mapped_nt, file_nt=buf.value)
-              if r.allocation_base is not None: e.allocation_base = r.allocation_base
+              if r.allocation_base: e.allocation_base, e.file_id = r.allocation_base, (stat.st_dev,stat.st_ino)
               return e
 
-          observe_native = mapped_evidence  # failure-only observation; cannot change the verdict
+          observe_native = mapped_evidence
+
+          def image_extent(proc, addr):
+              P, U, Z = C.c_void_p, C.c_uint32, C.c_size_t
+              class Region(C.Structure):  # WIN32_MEMORY_REGION_INFORMATION, x64
+                  _fields_ = [('base',P),('protect',U),('flags',U),('size',Z),('commit',Z)]
+              h = int(proc._handle)
+              guard(proc.poll() is None and kernel_api('GetProcessId',U,P)(h)==proc.pid, 'native-pid')
+              r, n = Region(), Z()
+              query = kernel_api('QueryVirtualMemoryInformation',C.c_int,P,P,C.c_int,P,Z,C.POINTER(Z))
+              guard(C.sizeof(r)==32 and query(h,addr,0,C.byref(r),32,C.byref(n)) and n.value==32,'image-extent')
+              return r.base,r.protect,r.flags,r.size
+
+          def image_page(proc, addr, p, e, modules, f):
+              base = e.allocation_base
+              guard((e.pid,e.base,e.size,e.state,e.kind,e.protect,e.allocation)==
+                    (proc.pid,addr,4096,4096,0x1000000,32,128), 'image-page')
+              def owners(snapshot):
+                  return [m for m in snapshot if m[0]==base or m[2]==p]
+              pre = owners(modules)
+              f.update(owner_count=len(pre),base_match=any(b==base for b,_,_ in pre))
+              guard(len(pre)==1 and pre[0][0]==base and pre[0][2]==p and
+                    0<base<base+pre[0][1]<=addr,'image-owner')
+              b,prot,flags,size = image_extent(proc,addr)
+              f.update(extent_base=b,extent_size=size,extent_flags=flags,extent_protect=prot,gap=addr-base-pre[0][1])
+              guard((b,prot,flags)==(base,128,4) and addr+4096<=b+size<=2**64,'image-extent')
+              a = mapped_evidence(proc,base,p)
+              s = p.stat()
+              f['same_id'] = s.st_ino!=0 and (s.st_dev,s.st_ino)==e.file_id==a.file_id
+              names = [n.casefold() for x in (a,e) for n in (x.mapped_nt,x.file_nt)]
+              guard((a.pid,a.base,a.allocation_base,a.kind,a.allocation,a.state)==
+                    (proc.pid,base,base,0x1000000,128,4096) and f['same_id'] and
+                    names[0].startswith('\\device\\') and len(set(names))==1,'image-identity')
+              guard(proc.poll() is None,'child-exit')
+              post = loader_images(proc.pid)
+              after = owners(post)
+              f['post_count'] = len(after)
+              guard(pre==after and not any(addr<b+n and b<addr+4096 for b,n,_ in post)
+                    and proc.poll() is None,'image-post')
+              print(f'auxiliary image page: pid={proc.pid} base={base} region={addr} extent={size} gap={f["gap"]}',flush=True)
 
           def loader_maps(proc, rows, modules, expected, windows, original, records, required):
               # Only the normal loader path yields a row eligible for DLL coverage.
@@ -243,6 +285,7 @@ jobs:
                   return directory.parent if directory.name == 'bin' else directory.parents[1]
               root, old = bundle(expected.parent), bundle(original)
               count = 0
+              auxiliary = False
               system32 = shipped = None
               def eligible(path):
                   nonlocal system32, shipped
@@ -276,9 +319,13 @@ jobs:
                   code = ('region-perms' if row.perms != 'r' else 'region-address' if addr <= 0 else
                           'region-size' if not valid_size else 'region-overlap' if overlap else None)
                   if code:
-                      # One observation after a definitive rejection. Never yield or retry this row.
                       try:
-                          if 0 < addr < 2**64 and eligible(path): observe_native(proc,addr,path,facts)
+                          if 0 < addr < 2**64 and eligible(path):
+                              e = observe_native(proc,addr,path,facts)
+                              if not auxiliary and row.perms=='xr' and size==4096 and addr%4096==0 and valid_size and not overlap:
+                                  image_page(proc,addr,path,e,modules,facts)
+                                  auxiliary = True
+                                  continue  # never yield: the module still needs an ordinary in-range map
                       except Exception as exc:
                           facts['observation_complete'] = False
                           if isinstance(exc,OriginFault): facts['observation_code'] = exc.code
@@ -360,35 +407,6 @@ jobs:
               check_version(b.stderr)
               require(a.returncode == 255 and not a.stdout and category != 'unclassified', 'unexplained version differential')
               print(f'Bundled -V private ProgramData: 10.4p1 Win32-OpenSSH-GitHub exe={exe}', flush=True)
-
-          class ConfigMismatch(RuntimeError):
-              """Contains only a fixed policy field name, never a parsed value."""
-
-          def check_config(output, key, trust, port, kind):
-              values = {}
-              for line in output.decode('utf-8').splitlines():
-                  name, _, value = line.partition(' ')
-                  values.setdefault(name.lower(), []).append(value)
-              def one(name, *allowed):
-                  if not any(values.get(name) == [v] for v in allowed):
-                      raise ConfigMismatch(name)
-              for name, allowed in {
-                  'hostname':['127.0.0.1'], 'user':['fixture'], 'port':[str(port)], 'batchmode':['yes'],
-                  'identitiesonly':['yes'], 'identityagent':['none'], 'clearallforwardings':['yes'],
-                  'forwardagent':['no'], 'forwardx11':['no'], 'stricthostkeychecking':['yes','true'],
-                  'updatehostkeys':['no','false'], 'globalknownhostsfile':['none'],
-                  'userknownhostsfile':[trust.as_posix()], 'identityfile':[str(key), key.as_posix()],
-                  'preferredauthentications':['publickey'],
-                  'requesttty':['false','no'], 'connectionattempts':['1'], 'connecttimeout':['10'],
-              }.items():
-                  one(name, *allowed)
-              for name in ('proxycommand','proxyjump','localforward','remoteforward','dynamicforward'):
-                  if name in values:
-                      raise ConfigMismatch(name)
-              if kind == 'unknown':
-                  one('hostkeyalias', 'never-enrolled-fixture')
-              elif 'hostkeyalias' in values:
-                  raise ConfigMismatch('hostkeyalias')
 
           def await_peer(listener, proc, state):
               deadline = time.monotonic()+14
@@ -524,10 +542,39 @@ jobs:
           import threading
           import time
           from zipfile import ZipFile, ZIP_DEFLATED
-          from diagnose import ConfigMismatch, OriginFault, OriginIO, await_peer, check_config, check_images, check_version, inspect, remember, verify_origins, version_pair
+          from diagnose import OriginFault, OriginIO, await_peer, check_images, check_version, inspect, remember, verify_origins, version_pair
 
           PAYLOAD = bytes(range(256)) * 4
           SSH_HASH = 'b67ff8becd203502190ec42ac7787c24c2cd3325ed7700485fe7a1c83d2a7957'
+          class ConfigMismatch(RuntimeError):
+              """Contains only a fixed policy field name, never a parsed value."""
+
+          def check_config(output, key, trust, port, kind):
+              values = {}
+              for line in output.decode('utf-8').splitlines():
+                  name, _, value = line.partition(' ')
+                  values.setdefault(name.lower(), []).append(value)
+              def one(name, *allowed):
+                  if not any(values.get(name) == [v] for v in allowed):
+                      raise ConfigMismatch(name)
+              for name, allowed in {
+                  'hostname':['127.0.0.1'], 'user':['fixture'], 'port':[str(port)], 'batchmode':['yes'],
+                  'identitiesonly':['yes'], 'identityagent':['none'], 'clearallforwardings':['yes'],
+                  'forwardagent':['no'], 'forwardx11':['no'], 'stricthostkeychecking':['yes','true'],
+                  'updatehostkeys':['no','false'], 'globalknownhostsfile':['none'],
+                  'userknownhostsfile':[trust.as_posix()], 'identityfile':[str(key), key.as_posix()],
+                  'preferredauthentications':['publickey'],
+                  'requesttty':['false','no'], 'connectionattempts':['1'], 'connecttimeout':['10'],
+              }.items():
+                  one(name, *allowed)
+              for name in ('proxycommand','proxyjump','localforward','remoteforward','dynamicforward'):
+                  if name in values:
+                      raise ConfigMismatch(name)
+              if kind == 'unknown':
+                  one('hostkeyalias', 'never-enrolled-fixture')
+              elif 'hostkeyalias' in values:
+                  raise ConfigMismatch('hostkeyalias')
+
 
           def require(condition, message):
               if not condition:
