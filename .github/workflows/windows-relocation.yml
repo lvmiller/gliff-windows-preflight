@@ -52,21 +52,19 @@ jobs:
           import os
           from pathlib import Path, PureWindowsPath
           import re
-          import select
+          from itertools import islice
           import subprocess as sp
-          import time
 
           def require(ok, message):
               if not ok:
                   raise RuntimeError(message)
 
-          # Only fixed tokens, booleans and bounded native integers reach an origin receipt.
           CODES = frozenset(('exe loader-path loader-origin required loader-exe loader-record '
               'file-id owners loader-map-mismatch missing-map region-perms region-address region-size '
               'region-overlap system-dir region-limit region-path native-pid native-base native-size '
               'native-state native-kind native-protect native-allocation native-prefix native-name '
               'native-query native-map-name native-disk-name native-abi child-exit snapshot maps '
-              'inspect native-api image-page image-owner image-identity image-extent image-post').split())
+              'inspect native-api image-page image-owner image-identity image-extent image-post image-tail').split())
           NAMES = {'d3dscache.dll','libcrypto.dll','libgtk-4-1.dll','libadwaita-1-0.dll','ssh.exe','demo.exe'}
           PERMS = {'r','rw','wc','x','xr','xrw','xwc','?','-',''}
           FIELDS = frozenset(('class name base size size_ok overlap perms count missing loader_base loaded_class '
@@ -86,7 +84,7 @@ jobs:
                   return 'origin='+self.code+''.join(f' {k}={safe(v)}' for k,v in self.facts.items() if k in FIELDS)
 
           class OriginIO(OSError):
-              """An OS error with only the sanitized origin receipt as its argument."""
+              pass
 
           def guard(ok, code, **facts):
               if not ok: raise OriginFault(code, **facts)
@@ -106,18 +104,13 @@ jobs:
               return {p.name.lower(): fingerprint(p) for p in directory.glob('*.dll')}
 
           def loader_images(pid):
-              # Toolhelp reads the target's loader module list, not the section name
-              # returned by GetMappedFileNameW. This runner and its children are x64.
+              # Toolhelp loader list, independent from mapped section names.
               from ctypes import wintypes as W
               class Entry(C.Structure):
                   _fields_ = [(n, W.DWORD) for n in ('size','module','pid','global_use','proc_use')] + [
                       ('base', C.c_void_p), ('length', W.DWORD), ('handle', W.HMODULE),
                       ('name', W.WCHAR*256), ('path', W.WCHAR*260)]
-              k = C.WinDLL('kernel32', use_last_error=True)
-              def api(name, result, *args):
-                  fn = getattr(k, name)
-                  fn.argtypes, fn.restype = args, result
-                  return fn
+              api = kernel_api
               snap = api('CreateToolhelp32Snapshot', W.HANDLE, W.DWORD, W.DWORD)(8, pid)
               if snap == C.c_void_p(-1).value:
                   raise C.WinError(C.get_last_error())
@@ -201,8 +194,7 @@ jobs:
               return Path(buf.value).resolve(strict=True)
 
           def mapped_evidence(proc, addr, path, detail=None):
-              # Metadata only, on the existing handle of the child launched by this
-              # fixture. Do not open an arbitrary process or read target memory.
+              # Query only the launched child's existing handle, never memory bytes.
               import msvcrt
               from ctypes import wintypes as W
               from types import SimpleNamespace
@@ -220,8 +212,6 @@ jobs:
               if detail is None: detail = {}
               detail.update(state=r.state, kind=r.kind, protect=r.protect, allocation=r.allocation,
                             allocation_base=r.allocation_base, native_base=r.base, native_size=r.size)
-              # Confirm that the observed address still names the same canonical file.
-              # Compare NT paths without guessing drive-letter/device substitutions.
               buf = C.create_unicode_buffer(32768)
               mapped_name = kernel_api('K32GetMappedFileNameW', W.DWORD, W.HANDLE, C.c_void_p, W.LPWSTR, W.DWORD)
               n = mapped_name(handle, addr, buf, len(buf))
@@ -251,10 +241,11 @@ jobs:
               guard(C.sizeof(r)==32 and query(h,addr,0,C.byref(r),32,C.byref(n)) and n.value==32,'image-extent')
               return r.base,r.protect,r.flags,r.size
 
-          def image_page(proc, addr, p, e, modules, f):
+          def image_region(proc,addr,p,e,modules,f,page=None):
               base = e.allocation_base
+              span,state,prot = (16384,8192,0) if page else (4096,4096,32)
               guard((e.pid,e.base,e.size,e.state,e.kind,e.protect,e.allocation)==
-                    (proc.pid,addr,4096,4096,0x1000000,32,128), 'image-page')
+                    (proc.pid,addr,span,state,0x1000000,prot,128),'image-tail' if page else 'image-page')
               def owners(snapshot):
                   return [m for m in snapshot if m[0]==base or m[2]==p]
               pre = owners(modules)
@@ -263,7 +254,7 @@ jobs:
                     0<base<base+pre[0][1]<=addr,'image-owner')
               b,prot,flags,size = image_extent(proc,addr)
               f.update(extent_base=b,extent_size=size,extent_flags=flags,extent_protect=prot,gap=addr-base-pre[0][1])
-              guard((b,prot,flags)==(base,128,4) and addr+4096<=b+size<=2**64,'image-extent')
+              guard((b,prot,flags)==(base,128,4) and addr+span<=b+size<=2**64,'image-extent')
               a = mapped_evidence(proc,base,p)
               s = p.stat()
               f['same_id'] = s.st_ino!=0 and (s.st_dev,s.st_ino)==e.file_id==a.file_id
@@ -275,17 +266,20 @@ jobs:
               post = loader_images(proc.pid)
               after = owners(post)
               f['post_count'] = len(after)
-              guard(pre==after and not any(addr<b+n and b<addr+4096 for b,n,_ in post)
-                    and proc.poll() is None,'image-post')
-              print(f'auxiliary image page: pid={proc.pid} base={base} region={addr} extent={size} gap={f["gap"]}',flush=True)
+              lo = addr-4096 if page else addr
+              guard(pre==after and not any(lo<b+n and b<addr+span for b,n,_ in post) and proc.poll() is None,'image-post')
+              proof = pre[0],e.file_id,names[0],b+size
+              guard(not page or (page==proof and addr+span==b+size),'image-tail')
+              tag = 'terminal image reservation' if page else 'auxiliary image page'
+              print(f'{tag}: pid={proc.pid} base={base} region={addr} extent={size} gap={f["gap"]}',flush=True)
+              return proof
 
           def loader_maps(proc, rows, modules, expected, windows, original, records, required):
-              # Only the normal loader path yields a row eligible for DLL coverage.
               def bundle(directory):
                   return directory.parent if directory.name == 'bin' else directory.parents[1]
               root, old = bundle(expected.parent), bundle(original)
               count = 0
-              auxiliary = False
+              page, pending = None, 0
               system32 = shipped = None
               def eligible(path):
                   nonlocal system32, shipped
@@ -304,13 +298,18 @@ jobs:
                           path.name.casefold() not in shipped and path.is_file() and path.resolve(strict=True) == path)
               for row in rows:
                   path = Path(row.path)
+                  if pending:
+                      guard(path==page[0][2] and int(row.addr,16)==pending and row.perms=='?' and
+                            row.rss==16384 and pending+16384==page[-1] and
+                            not any(pending<b+n and b<pending+16384 for b,n,_ in modules),'image-tail',base=pending)
+                  elif page:
+                      guard(int(row.addr,16)>=page[-1],'image-tail')
                   if path.suffix.casefold() != '.dll':
                       continue
                   addr = int(row.addr, 16)
                   if any(b <= addr < b+length for b,length,_ in modules):
                       yield addr, path
                       continue
-                  # psutil's Windows `rss` field is the VirtualQueryEx RegionSize.
                   size = row.rss
                   overlap = any(addr < b+length and b < addr+size for b,length,_ in modules)
                   valid_size = 0 < size <= 2**64-addr
@@ -322,10 +321,14 @@ jobs:
                       try:
                           if 0 < addr < 2**64 and eligible(path):
                               e = observe_native(proc,addr,path,facts)
-                              if not auxiliary and row.perms=='xr' and size==4096 and addr%4096==0 and valid_size and not overlap:
-                                  image_page(proc,addr,path,e,modules,facts)
-                                  auxiliary = True
-                                  continue  # never yield: the module still needs an ordinary in-range map
+                              if not page and row.perms=='xr' and size==4096 and addr%4096==0 and valid_size and not overlap:
+                                  page = image_region(proc,addr,path,e,modules,facts)
+                                  pending = addr+4096 if addr+4096<page[-1] else 0
+                                  continue
+                              if pending:
+                                  image_region(proc,addr,path,e,modules,facts,page)
+                                  pending = 0
+                                  continue
                       except Exception as exc:
                           facts['observation_complete'] = False
                           if isinstance(exc,OriginFault): facts['observation_code'] = exc.code
@@ -350,15 +353,16 @@ jobs:
                   guard(e.mapped_nt.casefold()==e.file_nt.casefold(), 'native-name', **facts)
                   print(f'non-executable system-file mapping: pid={proc.pid} region={addr:#x} bytes={size} '
                         f'MEM_MAPPED PAGE_READONLY class=system name={facts["name"]}', flush=True)
+              guard(not pending,'image-tail',base=pending)
 
           def inspect(proc, expected, windows, required, original, records):
               import psutil
-              modules, stage = [], 'snapshot'
+              modules,rows,stage = [],(), 'snapshot'
               try:
                   live = psutil.Process(proc.pid)
                   modules = loader_images(proc.pid)
                   stage = 'maps'
-                  rows = live.memory_maps(grouped=False)
+                  rows = iter(live.memory_maps(grouped=False))
                   maps = loader_maps(proc, rows, modules, expected, windows, original, records, required)
                   stage = 'inspect'
                   actual = Path(live.exe())
@@ -377,6 +381,11 @@ jobs:
                               post = covers(loader_images(proc.pid))
                               if proc.poll() is None: fault.facts['after'] = post
                       except Exception: pass  # no second snapshot can override the original rejection
+                  try:
+                      for r in islice(rows,3):
+                          if r.path.lower().endswith('.dll'):
+                              print('unverified later DLL',OriginFault('maps',perms=r.perms,size=r.rss),flush=True)
+                  except Exception: pass  # snapshot preview cannot alter the verdict
                   if isinstance(exc,OSError): raise OriginIO(fault) from None
                   raise fault from None
               for b,_,p in modules:
@@ -408,19 +417,6 @@ jobs:
               require(a.returncode == 255 and not a.stdout and category != 'unclassified', 'unexplained version differential')
               print(f'Bundled -V private ProgramData: 10.4p1 Win32-OpenSSH-GitHub exe={exe}', flush=True)
 
-          def await_peer(listener, proc, state):
-              deadline = time.monotonic()+14
-              while True:
-                  rc = proc.poll()
-                  if rc is not None:
-                      state.update(stage='child exited before accept', pre_accept_exit=rc)
-                      raise RuntimeError('child exited')
-                  left = deadline-time.monotonic()
-                  if left <= 0:
-                      state['stage'] = 'accept deadline (child alive)'
-                      raise TimeoutError()
-                  if select.select([listener], [], [], min(left, 0.1))[0]:
-                      return listener.accept()
           PY
 
       - name: Build a GTK4 and libadwaita relocation demonstrator
@@ -534,6 +530,7 @@ jobs:
           import os
           from pathlib import Path
           import re
+          import select
           import shutil
           import socket
           import subprocess as sp
@@ -542,10 +539,23 @@ jobs:
           import threading
           import time
           from zipfile import ZipFile, ZIP_DEFLATED
-          from diagnose import OriginFault, OriginIO, await_peer, check_images, check_version, inspect, remember, verify_origins, version_pair
+          from diagnose import OriginFault, OriginIO, check_images, check_version, inspect, remember, verify_origins, version_pair
 
           PAYLOAD = bytes(range(256)) * 4
           SSH_HASH = 'b67ff8becd203502190ec42ac7787c24c2cd3325ed7700485fe7a1c83d2a7957'
+          def await_peer(listener, proc, state):
+              deadline = time.monotonic()+14
+              while True:
+                  rc = proc.poll()
+                  if rc is not None:
+                      state.update(stage='child exited before accept', pre_accept_exit=rc)
+                      raise RuntimeError('child exited')
+                  left = deadline-time.monotonic()
+                  if left <= 0:
+                      state['stage'] = 'accept deadline (child alive)'
+                      raise TimeoutError()
+                  if select.select([listener], [], [], min(left, 0.1))[0]:
+                      return listener.accept()
           class ConfigMismatch(RuntimeError):
               """Contains only a fixed policy field name, never a parsed value."""
 
@@ -652,7 +662,6 @@ jobs:
                       for p in sorted(root.rglob('*')):
                           if p.is_file():
                               z.write(p, p.relative_to(root.parent).as_posix())
-              # Keys are generated only after extraction. Remove the builder's staged copy.
               shutil.rmtree(staging)
               print(f'Disposable ZIP sha256={sha(archive)}; vendor input sha256={SSH_HASH}', flush=True)
               return archive, gtk_failure
@@ -723,8 +732,6 @@ jobs:
 
           @contextlib.contextmanager
           def ssh_diagnostics(stage, stderr=None):
-              # Report fixed stage/category names and numeric codes, never raw stderr,
-              # exception text, argv, identity bytes or a host key.
               state = {'stage': stage}
               try:
                   yield state
@@ -752,7 +759,6 @@ jobs:
           def identity(private, windows):
               import paramiko
               sys32 = windows/'System32'
-              # Limit the generated identity to the current runner SID; no account or machine ACL changes.
               who = sp.check_output([sys32/'whoami.exe', '/user', '/fo', 'csv', '/nh'], timeout=5).decode(errors='replace')
               _, sid = next(csv.reader(who.splitlines()))
               require(re.fullmatch(r'S-1-[0-9-]+', sid), 'runner SID unavailable')
@@ -829,7 +835,6 @@ jobs:
                               channel.settimeout(6)
                               state['stage'] = 'loaded SSH origins'
                               inspect(proc, exe, windows, {'libcrypto.dll'}, original, records)
-                              # One KiB fits the fresh anonymous pipe. No PTY or text conversions.
                               state['stage'] = 'binary echo'
                               proc.stdin.write(PAYLOAD)
                               proc.stdin.close()
