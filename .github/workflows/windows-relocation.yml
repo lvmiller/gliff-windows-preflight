@@ -14,6 +14,7 @@ jobs:
         shell: msys2 {0}
     steps:
       - name: Install discovery tools on the ephemeral runner only
+        id: tools
         uses: msys2/setup-msys2@3c51bf698df1e37b2261f53cb67797b97761185c # v2.34.0
         with:
           msystem: UCRT64
@@ -33,6 +34,7 @@ jobs:
             mingw-w64-ucrt-x86_64-python-psutil
 
       - name: Verify public SSH input before extraction
+        id: verified
         working-directory: ${{ runner.temp }}
         run: |
           set -euo pipefail
@@ -46,6 +48,7 @@ jobs:
           printf '%s *OpenSSH-Win64.zip\n' b67ff8becd203502190ec42ac7787c24c2cd3325ed7700485fe7a1c83d2a7957 | sha256sum --check --strict -
 
       - name: Build a GTK4 and libadwaita relocation demonstrator
+        id: gtk_build
         working-directory: ${{ runner.temp }}
         run: |
           set -euo pipefail
@@ -115,6 +118,7 @@ jobs:
           }
           C
           cat > native.c <<'C'
+          #include <gdk/gdk.h>
           #include <gdk/win32/gdkwin32.h>
           #include <windows.h>
           int native_window_matches(GdkSurface *surface, const char *title) {
@@ -138,6 +142,10 @@ jobs:
           rsvg-convert -w 48 -h 48 -o gliff-relocation.png "$svg"
 
       - name: Archive, extract, test, move the whole bundle, and retest
+        # A failed build stays failed. Only that failure may open the SSH-only path.
+        if: ${{ !cancelled() && steps.tools.outcome == 'success' && steps.verified.outcome == 'success' && (steps.gtk_build.outcome == 'success' || steps.gtk_build.outcome == 'failure') }}
+        env:
+          GTK_BUILD_OUTCOME: ${{ steps.gtk_build.outcome }}
         working-directory: ${{ runner.temp }}
         run: |
           set -euo pipefail
@@ -154,6 +162,7 @@ jobs:
           import socket
           import subprocess as sp
           import sys
+          import tempfile
           import threading
           import time
           from zipfile import ZipFile, ZIP_DEFLATED
@@ -200,11 +209,7 @@ jobs:
                           shutil.copyfileobj(src, dst)
                       print(f'Pinned asset member={member} sha256={sha(path)}', flush=True)
 
-          def archive_bundle(work, ucrt, windows):
-              asset = work/'OpenSSH-Win64.zip'
-              require(sha(asset) == SSH_HASH, 'SSH archive digest mismatch')
-              stage = work/'staging'/'Gliff'
-              extract_client(asset, stage/'tools/ssh')
+          def stage_gtk(work, ucrt, windows, stage):
               tools = ucrt/'bin'
               stage_runtime(work/'demo.exe', stage/'bin', tools, tools/'objdump.exe', windows/'System32')
               schemas = Path('share/glib-2.0/schemas')
@@ -213,15 +218,38 @@ jobs:
               icons = Path('share/icons/hicolor')
               copy(ucrt/icons/'index.theme', stage/icons/'index.theme')
               copy(work/'gliff-relocation.png', stage/icons/'48x48/actions/gliff-relocation.png')
+
+          def archive_bundle(work, ucrt, windows, build):
+              require(build in ('success', 'failure'), 'unexpected GTK build outcome')
+              asset = work/'OpenSSH-Win64.zip'
+              require(sha(asset) == SSH_HASH, 'SSH archive digest mismatch')
+              staging = work/'staging'
+              ssh = staging/'ssh'/'Gliff'
+              extract_client(asset, ssh/'tools/ssh')
+              roots = [ssh]
+              gtk_failure = None
+              if build == 'failure':
+                  gtk_failure = 'GTK build failed'
+              else:
+                  gtk_root = staging/'gtk'/'Gliff'
+                  try:
+                      stage_gtk(work, ucrt, windows, gtk_root)
+                  except Exception as exc:  # Never admit a partially staged GTK tree.
+                      gtk_failure = f'GTK staging failed: {type(exc).__name__}: {exc}'
+                  else:
+                      roots.append(gtk_root)
+              if gtk_failure:
+                  print(f'FAIL {gtk_failure}; continuing verified SSH-only checks', flush=True)
               archive = work/'fixture.zip'
               with ZipFile(archive, 'x', ZIP_DEFLATED) as z:
-                  for p in sorted(stage.rglob('*')):
-                      if p.is_file():
-                          z.write(p, p.relative_to(stage.parent).as_posix())
+                  for root in roots:
+                      for p in sorted(root.rglob('*')):
+                          if p.is_file():
+                              z.write(p, p.relative_to(root.parent).as_posix())
               # Keys are generated only after extraction. Remove the builder's staged copy.
-              shutil.rmtree(stage.parent)
+              shutil.rmtree(staging)
               print(f'Disposable ZIP sha256={sha(archive)}; vendor input sha256={SSH_HASH}', flush=True)
-              return archive
+              return archive, gtk_failure
 
           def child_env(root, private, windows):
               # Allowlist, not a modified builder environment. Never add System32/OpenSSH or UCRT64.
@@ -257,8 +285,8 @@ jobs:
                       print(f'  loaded={p}', flush=True)
 
           @contextlib.contextmanager
-          def child(args, cwd, env):
-              proc = sp.Popen(args, cwd=cwd, env=env, stdin=sp.PIPE, stdout=sp.PIPE, stderr=sp.PIPE)
+          def child(args, cwd, env, *, stderr=sp.PIPE):
+              proc = sp.Popen(args, cwd=cwd, env=env, stdin=sp.PIPE, stdout=sp.PIPE, stderr=stderr)
               try:
                   yield proc
               finally:
@@ -297,6 +325,32 @@ jobs:
               require(rc == 255 and specific in msg and b'host key verification failed' in msg and attempts == 0,
                       f'{kind}: not a verified pre-auth host-key refusal (exit={rc}, auth_attempts={attempts})')
 
+          def stderr_tail(stream):
+              end = stream.seek(0, os.SEEK_END)
+              stream.seek(max(0, end - 4096))
+              return stream.read(4096)
+
+          @contextlib.contextmanager
+          def ssh_diagnostics(stage, stderr=None):
+              # Report fixed stage/category names and numeric codes, never raw stderr,
+              # exception text, argv, identity bytes or a host key.
+              state = {'stage': stage}
+              try:
+                  yield state
+              except Exception as exc:
+                  tail = stderr_tail(stderr).lower() if stderr is not None else b''
+                  category = next((label for fragment, label in (
+                      (b'bad owner or permissions', 'permissions'), (b'unprotected private key', 'permissions'),
+                      (b'permission denied (publickey', 'authentication denied'), (b'load key', 'identity load'),
+                      (b'host key verification failed', 'host trust'), (b'connection refused', 'refused'),
+                      (b'timed out', 'timeout'), (b'connection reset', 'reset'),
+                  ) if fragment in tail), 'unclassified')
+                  proc = state.get('process')
+                  rc = proc.returncode if proc is not None else getattr(exc, 'returncode', None)
+                  code = getattr(exc, 'winerror', None) or getattr(exc, 'errno', None)
+                  raise RuntimeError(f"SSH stage={state['stage']} error={type(exc).__name__} "
+                                     f"exit_after_cleanup={rc} os_code={code} stderr_category={category}") from None
+
           def identity(private, windows):
               import paramiko
               sys32 = windows/'System32'
@@ -311,7 +365,7 @@ jobs:
               key.write_private_key_file(str(path))
               return key, path
 
-          def ssh_case(root, cwd, private, windows, listener, hostkey, user, identity_file, trust_hash, kind):
+          def ssh_case(root, cwd, private, windows, listener, hostkey, user, identity_file, trust_hash, kind, state, log):
               import paramiko
               class Echo(paramiko.ServerInterface):
                   def __init__(self):
@@ -343,20 +397,26 @@ jobs:
               for option in opts:
                   args.extend(['-o', option])
               args.extend(['--', '127.0.0.1', 'binary-echo'])
-              with child(args, cwd, child_env(root, private, windows)) as proc:
+              state['stage'] = 'launch bundled ssh'
+              with child(args, cwd, child_env(root, private, windows), stderr=log) as proc:
+                  state.update(stage='accept loopback connection', process=proc)
                   conn, peer = listener.accept()
+                  state['stage'] = 'SSH handshake'
                   with conn, paramiko.Transport(conn) as transport:
                       require(peer[0] == '127.0.0.1', 'non-loopback peer')
                       gate = Echo()
                       transport.add_server_key(hostkey)
                       transport.start_server(event=threading.Event(), server=gate)
                       if kind == 'trusted':
+                          state['stage'] = 'public-key authentication and fixed exec'
                           channel = transport.accept(14)
                           require(channel is not None and gate.exec_seen.wait(5) and gate.attempts > 0, 'missing authenticated fixed exec')
                           with channel:
                               channel.settimeout(6)
+                              state['stage'] = 'loaded SSH origins'
                               inspect(proc, exe, windows, {p.name.lower() for p in exe.parent.glob('*.dll')})
                               # One KiB fits the fresh anonymous pipe. No PTY or text conversions.
+                              state['stage'] = 'binary echo'
                               proc.stdin.write(PAYLOAD)
                               proc.stdin.close()
                               proc.stdin = None
@@ -375,21 +435,28 @@ jobs:
                           require(proc.returncode == 0 and out == PAYLOAD, f'binary echo differs (exit={proc.returncode})')
                           print(f'Authenticated binary echo: bytes={len(out)} sha256={hashlib.sha256(out).hexdigest()}', flush=True)
                       else:
-                          out, err = proc.communicate(timeout=15)
-                          verify_rejection(kind, proc.returncode, err, gate.attempts)
+                          state['stage'] = kind + ' host-key refusal'
+                          out, _ = proc.communicate(timeout=15)
+                          verify_rejection(kind, proc.returncode, stderr_tail(log), gate.attempts)
                           require(not out and not gate.exec_seen.is_set(), 'unexpected command output on rejected host')
                           print(f'{kind} host rejected before authentication: exe={exe} exit={proc.returncode}', flush=True)
               require(sha(trust) == trust_hash, 'SSH changed seeded trust')
               print(f'Trust unchanged: {trust} sha256={trust_hash}', flush=True)
 
           def ssh_fixture(stack, first, private, windows):
+              with ssh_diagnostics('bind loopback listener') as state:
+                  return prepare_ssh(stack, first, private, windows, state)
+
+          def prepare_ssh(stack, first, private, windows, state):
               import paramiko
               listener = stack.enter_context(socket.socket(socket.AF_INET, socket.SOCK_STREAM))
               listener.bind(('127.0.0.1', 0))
               listener.listen(1)
               listener.settimeout(14)
               port = listener.getsockname()[1]
+              state['stage'] = 'identity generation and ACL'
               user, keyfile = identity(private, windows)
+              state['stage'] = 'fixture host keys and trust'
               host, changed = (paramiko.RSAKey.generate(2048) for _ in range(2))
               data = first/'data/ssh'
               data.mkdir(parents=True)
@@ -399,15 +466,16 @@ jobs:
               trust_hash = sha(trust)
               print(f'Fixture endpoint=127.0.0.1:{port} seeded trust sha256={trust_hash}', flush=True)
               def run(root, cwd, kind):
-                  ssh_case(root, cwd, private, windows, listener, changed if kind == 'changed' else host,
-                           user, keyfile, trust_hash, kind)
+                  with tempfile.TemporaryFile(dir=private) as log, ssh_diagnostics('configure client', log) as state:
+                      ssh_case(root, cwd, private, windows, listener, changed if kind == 'changed' else host,
+                               user, keyfile, trust_hash, kind, state, log)
               return run
 
           def main():
               logging.getLogger('paramiko').setLevel(logging.CRITICAL)
               work = Path.cwd().resolve()
               windows = Path(os.environ['WINDIR']).resolve()
-              archive = archive_bundle(work, Path(sys.argv[1]), windows)
+              archive, gtk_failure = archive_bundle(work, Path(sys.argv[1]), windows, os.environ['GTK_BUILD_OUTCOME'])
               first, second = work/'First extracted path'/'Gliff', work/'Different moved path'/'Gliff'
               private, cwd = work/'fixture state', work/'unrelated empty cwd'
               cwd.mkdir()
@@ -415,7 +483,7 @@ jobs:
               with ZipFile(archive) as z:
                   z.extractall(first.parent)
               require(not (first/'data').exists(), 'state present at extraction')
-              failures = []
+              failures = [gtk_failure] if gtk_failure else []
               def check(label, run):
                   try:
                       result = run()
@@ -435,7 +503,8 @@ jobs:
                               first.rename(second)
                               require(not first.exists() and second.is_dir(), 'whole-bundle move not established')
                               print(f'Moved {first} -> {second}; original absent', flush=True)
-                          check(phase+' GTK', lambda: gtk(root, cwd, private, windows))
+                          if gtk_failure is None:
+                              check(phase+' GTK', lambda: gtk(root, cwd, private, windows))
                           if ssh is None:
                               continue  # Setup failure is recorded; both GTK phases still run.
                           for kind in (['trusted'] if phase == 'before' else ['trusted', 'unknown', 'changed']):
