@@ -60,6 +60,41 @@ jobs:
               if not ok:
                   raise RuntimeError(message)
 
+          # Only fixed tokens, booleans and bounded native integers reach an origin receipt.
+          CODES = frozenset(('exe loader-path loader-origin required loader-exe loader-record '
+              'file-id owners loader-map-mismatch missing-map region-perms region-address region-size '
+              'region-overlap system-dir region-limit region-path native-pid native-base native-size '
+              'native-state native-kind native-protect native-allocation native-prefix native-name '
+              'native-query native-map-name native-disk-name native-abi child-exit snapshot maps '
+              'inspect native-api').split())
+          NAMES = {'d3dscache.dll','libcrypto.dll','libgtk-4-1.dll','libadwaita-1-0.dll','ssh.exe','demo.exe'}
+          PERMS = {'r','rw','wc','x','xr','xrw','xwc','?','-',''}
+          FIELDS = frozenset(('class name base size size_ok overlap perms count missing loader_base loaded_class '
+              'windows_spelling_equal observed before after observation_complete observation_code '
+              'state kind protect allocation allocation_base native_base native_size name_match').split())
+
+          class OriginFault(RuntimeError):
+              def __init__(self, code, **facts):
+                  self.code = code if code in CODES else 'inspect'
+                  self.facts = facts
+              def __str__(self):
+                  labels = NAMES | PERMS | CODES | {'other','shipped','system','external','unknown','original'}
+                  def safe(v):
+                      if type(v) in (bool,int) and 0 <= v < 2**64: return str(v)
+                      return v if isinstance(v,str) and v in labels and v else 'other'
+                  return 'origin='+self.code+''.join(f' {k}={safe(v)}' for k,v in self.facts.items() if k in FIELDS)
+
+          class OriginIO(OSError):
+              """An OS error with only the sanitized origin receipt as its argument."""
+
+          def guard(ok, code, **facts):
+              if not ok: raise OriginFault(code, **facts)
+
+          def label(path, directory, windows):
+              kind = 'shipped' if path.parent == directory else 'system' if path.is_relative_to(windows) else 'external'
+              name = path.name.casefold()
+              return {'class':kind, 'name':name if name in NAMES else 'other'}
+
           def fingerprint(path):
               with path.open('rb') as f:
                   s = os.fstat(f.fileno())
@@ -94,8 +129,7 @@ jobs:
                   if not first(snap, C.byref(entry)):
                       raise C.WinError(C.get_last_error())
                   while True:
-                      require(entry.pid == pid and entry.base and entry.length and 0 < len(entry.path) < 259,
-                              'incomplete loader record')
+                      guard(entry.pid == pid and entry.base and entry.length and 0 < len(entry.path) < 259, 'loader-record')
                       modules.append((entry.base, entry.length, Path(entry.path)))
                       if not more(snap, C.byref(entry)):
                           if C.get_last_error() != 18:  # ERROR_NO_MORE_FILES
@@ -105,46 +139,52 @@ jobs:
                   api('CloseHandle', W.BOOL, W.HANDLE)(snap)
 
           def verify_origins(expected, actual, dlls, windows, required):
-              require(expected.resolve() == actual.resolve(), f'wrong live executable: {actual}')
+              guard(expected.resolve() == actual.resolve(), 'exe', **label(actual, expected.parent, windows))
               shipped = {p.name.lower() for p in expected.parent.glob('*.dll')}
               local = set()
               for p in dlls:
-                  require(p.parent == expected.parent or p.is_relative_to(windows), f'unexpected loader path: {p}')
+                  guard(p.parent == expected.parent or p.is_relative_to(windows), 'loader-path', **label(p,expected.parent,windows))
                   p = p.resolve()
                   if p.parent == expected.parent:
                       local.add(p.name.lower())
                   else:
-                      require(p.name.lower() not in shipped and p.is_relative_to(windows), f'unexpected DLL origin: {p}')
-              require(required <= local, f'missing loaded bundle DLLs: {sorted(required-local)}')
+                      guard(p.name.lower() not in shipped and p.is_relative_to(windows), 'loader-origin', **label(p,expected.parent,windows))
+              if required-local:
+                  name = min(required-local)
+                  raise OriginFault('required', name=name if name in NAMES else 'other', missing=len(required-local))
 
           def check_images(expected, actual, modules, maps, windows, required, original, records):
               directory = expected.parent
               old_root = original.parent if original.name == 'bin' else original.parents[1]
-              require(sum(p == expected for _,_,p in modules) == 1, 'loader executable mismatch')
+              guard(sum(p == expected for _,_,p in modules) == 1, 'loader-exe')
               verify_origins(expected, actual, [p for _,_,p in modules if p != expected], windows, required)
               seen, stale = set(), set()
               for base, length, p in modules:
-                  require(p.is_absolute() and p.is_file() and base > 0 and length > 0, f'incomplete loader image: {p}')
+                  guard(p.is_absolute() and p.is_file() and base > 0 and length > 0, 'loader-record', base=base, **label(p,directory,windows))
                   if p.parent == directory and p != expected:
-                      require(p.resolve() == p and records.get(p.name.lower()) == fingerprint(p),
-                              f'file ID or bytes differ from extracted image: {p}')
+                      guard(p.resolve() == p and records.get(p.name.lower()) == fingerprint(p),
+                            'file-id', base=base, **label(p,directory,windows))
               for addr, mapped in maps:
                   owners = [(b,p) for b,size,p in modules if b <= addr < b+size]
-                  require(len(owners) == 1, f'unaccounted DLL mapping {mapped} at {addr:#x}')
+                  guard(len(owners) == 1, 'owners', base=addr, count=len(owners), **label(mapped,directory,windows))
                   b, loaded = owners[0]
                   seen.add(b)
                   if mapped == loaded:
                       continue
-                  require(loaded.parent == directory and loaded.suffix.lower() == '.dll' and
-                          original != directory and mapped == original/loaded.name and
-                          not old_root.exists() and not mapped.exists() and loaded.name.lower() in records,
-                          f'loader/mapping mismatch at {addr:#x}: {loaded} vs {mapped}')
+                  guard(loaded.parent == directory and loaded.suffix.lower() == '.dll' and
+                        original != directory and mapped == original/loaded.name and
+                        not old_root.exists() and not mapped.exists() and loaded.name.lower() in records,
+                        'loader-map-mismatch', base=addr, loader_base=b, loaded_class=label(loaded,directory,windows)['class'],
+                        windows_spelling_equal=PureWindowsPath(loaded)==PureWindowsPath(mapped),
+                        **label(mapped,directory,windows))
                   if b not in stale:
                       dev, ino, size, digest = records[loaded.name.lower()]
                       print(f'stale mapped name: region={addr:#x} base={b:#x} mapped={mapped} '
                             f'loader={loaded} file_id={dev}:{ino} bytes={size} sha256={digest}', flush=True)
                       stale.add(b)
-              require(all(b in seen for b,_,p in modules if p.suffix.lower() == '.dll'), 'missing mapped DLL addresses')
+              for b,size,p in modules:
+                  if p.suffix.lower() == '.dll' and b not in seen:
+                      raise OriginFault('missing-map', base=b, size=size, **label(p,directory,windows))
 
           def kernel_api(name, result, *args):
               fn = getattr(C.WinDLL('kernel32', use_last_error=True), name)
@@ -158,7 +198,7 @@ jobs:
               require(0 < n < len(buf), 'incomplete native system directory')
               return Path(buf.value).resolve(strict=True)
 
-          def mapped_evidence(proc, addr, path):
+          def mapped_evidence(proc, addr, path, detail=None):
               # Metadata only, on the existing handle of the child launched by this
               # fixture. Do not open an arbitrary process or read target memory.
               import msvcrt
@@ -168,26 +208,34 @@ jobs:
                   _fields_ = [('base', C.c_void_p), ('allocation_base', C.c_void_p),
                               ('allocation', W.DWORD), ('partition', W.WORD), ('size', C.c_size_t),
                               ('state', W.DWORD), ('protect', W.DWORD), ('kind', W.DWORD)]
-              require(C.sizeof(C.c_void_p) == 8 and C.sizeof(Region) == 48, 'expected x64 memory metadata')
+              guard(C.sizeof(C.c_void_p) == 8 and C.sizeof(Region) == 48, 'native-abi')
               handle = int(proc._handle)
               pid = kernel_api('GetProcessId', W.DWORD, W.HANDLE)(handle)
-              require(pid == proc.pid and proc.poll() is None, 'fixture process unavailable')
+              guard(pid == proc.pid and proc.poll() is None, 'native-pid')
               r = Region()
               query = kernel_api('VirtualQueryEx', C.c_size_t, W.HANDLE, C.c_void_p, C.POINTER(Region), C.c_size_t)
-              require(query(handle, addr, C.byref(r), C.sizeof(r)) == C.sizeof(r), 'incomplete region metadata')
+              guard(query(handle, addr, C.byref(r), C.sizeof(r)) == C.sizeof(r), 'native-query')
+              if detail is None: detail = {}
+              detail.update(state=r.state, kind=r.kind, protect=r.protect, allocation=r.allocation,
+                            allocation_base=r.allocation_base, native_base=r.base, native_size=r.size)
               # Confirm that the observed address still names the same canonical file.
               # Compare NT paths without guessing drive-letter/device substitutions.
               buf = C.create_unicode_buffer(32768)
               mapped_name = kernel_api('K32GetMappedFileNameW', W.DWORD, W.HANDLE, C.c_void_p, W.LPWSTR, W.DWORD)
               n = mapped_name(handle, addr, buf, len(buf))
-              require(0 < n < len(buf), 'incomplete mapped filename')
+              guard(0 < n < len(buf), 'native-map-name', **detail)
               mapped_nt = buf.value
               final_name = kernel_api('GetFinalPathNameByHandleW', W.DWORD, W.HANDLE, W.LPWSTR, W.DWORD, W.DWORD)
               with path.open('rb') as f:
                   n = final_name(msvcrt.get_osfhandle(f.fileno()), buf, len(buf), 2)  # VOLUME_NAME_NT
-              require(0 < n < len(buf), 'incomplete disk filename')
-              return SimpleNamespace(pid=pid, base=r.base, size=r.size, state=r.state, allocation=r.allocation,
-                                     protect=r.protect, kind=r.kind, mapped_nt=mapped_nt, file_nt=buf.value)
+              guard(0 < n < len(buf), 'native-disk-name', **detail)
+              detail['name_match'] = mapped_nt.casefold()==buf.value.casefold()
+              e = SimpleNamespace(pid=pid, base=r.base, size=r.size, state=r.state, allocation=r.allocation,
+                                  protect=r.protect, kind=r.kind, mapped_nt=mapped_nt, file_nt=buf.value)
+              if r.allocation_base is not None: e.allocation_base = r.allocation_base
+              return e
+
+          observe_native = mapped_evidence  # failure-only observation; cannot change the verdict
 
           def loader_maps(proc, rows, modules, expected, windows, original, records, required):
               # Only the normal loader path yields a row eligible for DLL coverage.
@@ -195,6 +243,22 @@ jobs:
                   return directory.parent if directory.name == 'bin' else directory.parents[1]
               root, old = bundle(expected.parent), bundle(original)
               count = 0
+              system32 = shipped = None
+              def eligible(path):
+                  nonlocal system32, shipped
+                  if system32 is None:
+                      system32 = native_system32()
+                      guard(system32 == (windows/'System32').resolve(strict=True), 'system-dir')
+                      shipped = {p.name.casefold() for p in root.rglob('*') if p.suffix.casefold() == '.dll'}
+                      from zipfile import ZipFile
+                      with ZipFile(root.parent.parent/'fixture.zip') as archive:
+                          shipped.update(Path(i.filename).name.casefold() for i in archive.infolist()
+                                         if i.filename.casefold().endswith('.dll'))
+                      shipped.update(n.casefold() for n in (*records, *required))
+                  lexical = PureWindowsPath(path)
+                  return (path.is_absolute() and lexical.is_relative_to(PureWindowsPath(system32)) and
+                          not any(lexical.is_relative_to(PureWindowsPath(d)) for d in (root, old)) and
+                          path.name.casefold() not in shipped and path.is_file() and path.resolve(strict=True) == path)
               for row in rows:
                   path = Path(row.path)
                   if path.suffix.casefold() != '.dll':
@@ -205,43 +269,69 @@ jobs:
                       continue
                   # psutil's Windows `rss` field is the VirtualQueryEx RegionSize.
                   size = row.rss
-                  require(row.perms == 'r' and addr > 0 and 0 < size <= 2**64-addr and
-                          not any(addr < b+length and b < addr+size for b,length,_ in modules),
-                          f'ambiguous unmatched DLL region {path} at {addr:#x}')
-                  if count == 0:
-                      system32 = native_system32()
-                      require(system32 == (windows/'System32').resolve(strict=True), 'unexpected system directory')
-                      shipped = {p.name.casefold() for p in root.rglob('*') if p.suffix.casefold() == '.dll'}
-                      # The ZIP also covers a shipped DLL missing from the moved tree.
-                      from zipfile import ZipFile
-                      with ZipFile(root.parent.parent/'fixture.zip') as archive:
-                          shipped.update(Path(i.filename).name.casefold() for i in archive.infolist()
-                                         if i.filename.casefold().endswith('.dll'))
-                      shipped.update(n.casefold() for n in (*records, *required))
+                  overlap = any(addr < b+length and b < addr+size for b,length,_ in modules)
+                  valid_size = 0 < size <= 2**64-addr
+                  facts = dict(base=addr, size=size, size_ok=valid_size, overlap=overlap,
+                               perms=row.perms if row.perms in PERMS else 'other', **label(path,expected.parent,windows))
+                  code = ('region-perms' if row.perms != 'r' else 'region-address' if addr <= 0 else
+                          'region-size' if not valid_size else 'region-overlap' if overlap else None)
+                  if code:
+                      # One observation after a definitive rejection. Never yield or retry this row.
+                      try:
+                          if 0 < addr < 2**64 and eligible(path): observe_native(proc,addr,path,facts)
+                      except Exception as exc:
+                          facts['observation_complete'] = False
+                          if isinstance(exc,OriginFault): facts['observation_code'] = exc.code
+                      raise OriginFault(code, **facts)
                   count += 1
-                  require(count <= 256, 'too many unmatched DLL regions')
-                  lexical = PureWindowsPath(path)
-                  require(path.is_absolute() and lexical.is_relative_to(PureWindowsPath(system32)) and
-                          not any(lexical.is_relative_to(PureWindowsPath(d)) for d in (root, old)) and
-                          path.name.casefold() not in shipped and path.is_file() and path.resolve(strict=True) == path,
-                          f'unapproved non-loader DLL path: {path}')
-                  e = mapped_evidence(proc, addr, path)
-                  require((e.pid, e.base, e.size) == (proc.pid, addr, size) and
-                          (e.state, e.kind, e.protect, e.allocation) == (0x1000, 0x40000, 2, 2) and
-                          e.mapped_nt.casefold().startswith('\\device\\') and e.mapped_nt.casefold() == e.file_nt.casefold(),
-                          f'unverified mapped-data region {path} at {addr:#x}')
+                  guard(count <= 256, 'region-limit', **facts)
+                  guard(eligible(path), 'region-path', **facts)
+                  try:
+                      e = mapped_evidence(proc, addr, path)
+                  except OSError:
+                      raise OriginIO(OriginFault('native-api', **facts)) from None
+                  except OriginFault as exc:
+                      exc.facts.update(facts)
+                      raise
+                  facts.update(native_base=e.base, native_size=e.size, state=e.state, kind=e.kind,
+                               protect=e.protect, allocation=e.allocation, allocation_base=getattr(e,'allocation_base',None),
+                               name_match=e.mapped_nt.casefold()==e.file_nt.casefold())
+                  for field, want in [('pid',proc.pid),('base',addr),('size',size),('state',0x1000),
+                                      ('kind',0x40000),('protect',2),('allocation',2)]:
+                      guard(getattr(e,field)==want, 'native-'+field, observed=getattr(e,field), **facts)
+                  guard(e.mapped_nt.casefold().startswith('\\device\\'), 'native-prefix', **facts)
+                  guard(e.mapped_nt.casefold()==e.file_nt.casefold(), 'native-name', **facts)
                   print(f'non-executable system-file mapping: pid={proc.pid} region={addr:#x} bytes={size} '
-                        f'MEM_MAPPED PAGE_READONLY file={path}', flush=True)
+                        f'MEM_MAPPED PAGE_READONLY class=system name={facts["name"]}', flush=True)
 
           def inspect(proc, expected, windows, required, original, records):
               import psutil
-              live = psutil.Process(proc.pid)
-              modules = loader_images(proc.pid)
-              maps = loader_maps(proc, live.memory_maps(grouped=False), modules, expected, windows, original, records, required)
-              actual = Path(live.exe())
-              print(f'Live pid={proc.pid} exe={actual} exe_sha256={fingerprint(expected)[3]}', flush=True)
-              check_images(expected, actual, modules, maps, windows, required, original, records)
-              require(proc.poll() is None, 'child exited during inspection')
+              modules, stage = [], 'snapshot'
+              try:
+                  live = psutil.Process(proc.pid)
+                  modules = loader_images(proc.pid)
+                  stage = 'maps'
+                  rows = live.memory_maps(grouped=False)
+                  maps = loader_maps(proc, rows, modules, expected, windows, original, records, required)
+                  stage = 'inspect'
+                  actual = Path(live.exe())
+                  print(f'Live pid={proc.pid} exe={actual if actual == expected else "other"} exe_sha256={fingerprint(expected)[3]}', flush=True)
+                  check_images(expected, actual, modules, maps, windows, required, original, records)
+                  guard(proc.poll() is None, 'child-exit')
+              except Exception as exc:
+                  fault = (exc if isinstance(exc,OriginFault) else exc.args[0] if isinstance(exc,OriginIO)
+                           else OriginFault(stage))
+                  addr = fault.facts.get('base')
+                  if type(addr) is int and 0 < addr < 2**64:
+                      covers = lambda images: any(b <= addr < b+size for b,size,_ in images)
+                      fault.facts.update(before=covers(modules), after='unknown')
+                      try:
+                          if proc.poll() is None:
+                              post = covers(loader_images(proc.pid))
+                              if proc.poll() is None: fault.facts['after'] = post
+                      except Exception: pass  # no second snapshot can override the original rejection
+                  if isinstance(exc,OSError): raise OriginIO(fault) from None
+                  raise fault from None
               for b,_,p in modules:
                   if p.parent == expected.parent:
                       print(f'  loader_base={b:#x} loaded={p}', flush=True)
@@ -434,7 +524,7 @@ jobs:
           import threading
           import time
           from zipfile import ZipFile, ZIP_DEFLATED
-          from diagnose import ConfigMismatch, await_peer, check_config, check_images, check_version, inspect, remember, verify_origins, version_pair
+          from diagnose import ConfigMismatch, OriginFault, OriginIO, await_peer, check_config, check_images, check_version, inspect, remember, verify_origins, version_pair
 
           PAYLOAD = bytes(range(256)) * 4
           SSH_HASH = 'b67ff8becd203502190ec42ac7787c24c2cd3325ed7700485fe7a1c83d2a7957'
@@ -503,8 +593,8 @@ jobs:
                   gtk_root = staging/'gtk'/'Gliff'
                   try:
                       stage_gtk(work, ucrt, windows, gtk_root)
-                  except Exception as exc:  # Never admit a partially staged GTK tree.
-                      gtk_failure = f'GTK staging failed: {type(exc).__name__}: {exc}'
+                  except Exception:  # Never admit a partially staged GTK tree.
+                      gtk_failure = 'GTK staging failed'
                   else:
                       roots.append(gtk_root)
               if gtk_failure:
@@ -558,9 +648,9 @@ jobs:
                       time.sleep(0.05)
                   if not ready.exists():
                       if proc.poll() is not None:
-                          _, err = proc.communicate(timeout=2)
-                          print(err.decode(errors='replace')[-2000:], flush=True)
+                          proc.communicate(timeout=2)
                       raise RuntimeError(f'GTK schema/icon/window readiness not established (exit={proc.poll()}); no visual pass')
+                  print('GUI ready: titled Win32 window, text, schema, decoded icon', flush=True)
                   required = set()
                   for prefix in ('libgtk-4-', 'libadwaita-1-'):
                       dll, = exe.parent.glob(prefix+'*.dll')
@@ -568,7 +658,7 @@ jobs:
                   inspect(proc, exe, windows, required, original, records)
                   out, err = proc.communicate(b'\n', timeout=5)
                   require(proc.returncode == 0 and b'MAPPED Win32 title=Gliff relocation fixture' in out, 'GTK evidence incomplete')
-                  print(out.decode(errors='replace').strip(), flush=True)
+                  print('GTK child completed and supplied the expected mapped-title evidence', flush=True)
 
           def verify_rejection(kind, rc, stderr, attempts):
               msg = stderr.lower()
@@ -580,6 +670,9 @@ jobs:
               end = stream.seek(0, os.SEEK_END)
               stream.seek(max(0, end - 4096))
               return stream.read(4096)
+
+          class SshFailure(RuntimeError):
+              """Sanitized stage, status and optional origin receipt."""
 
           @contextlib.contextmanager
           def ssh_diagnostics(stage, stderr=None):
@@ -601,9 +694,13 @@ jobs:
                   proc = state.get('process')
                   rc = proc.returncode if proc is not None else getattr(exc, 'returncode', None)
                   code = getattr(exc, 'winerror', None) or getattr(exc, 'errno', None)
-                  raise RuntimeError(f"SSH stage={state['stage']} error={type(exc).__name__} "
-                                     f"pre_accept_exit={state.get('pre_accept_exit')} cleanup={state.get('cleanup')} exit_after_cleanup={rc} "
-                                     f"os_code={code} stderr_category={category}") from None
+                  origin = f' {exc}' if isinstance(exc,(OriginFault,OriginIO)) else ''
+                  name = type(exc).__name__
+                  if name not in ('TimeoutError','CalledProcessError','OSError','RuntimeError','OriginFault','OriginIO','ConfigMismatch'):
+                      name = 'other'
+                  raise SshFailure(f"SSH stage={state['stage']} error={name}{origin} "
+                                   f"pre_accept_exit={state.get('pre_accept_exit')} cleanup={state.get('cleanup')} exit_after_cleanup={rc} "
+                                   f"os_code={code} stderr_category={category}") from None
 
           def identity(private, windows):
               import paramiko
@@ -680,6 +777,7 @@ jobs:
                           state['stage'] = 'public-key authentication and fixed exec'
                           channel = transport.accept(14)
                           require(channel is not None and gate.exec_seen.wait(5) and gate.attempts > 0, 'missing authenticated fixed exec')
+                          print('SSH trusted: publickey authenticated, fixed exec accepted', flush=True)
                           with channel:
                               channel.settimeout(6)
                               state['stage'] = 'loaded SSH origins'
@@ -766,7 +864,8 @@ jobs:
                       return result
                   except Exception as exc:
                       failures.append(label)
-                      print(f'FAIL {label}: {type(exc).__name__}: {exc}', flush=True)
+                      reason = str(exc) if isinstance(exc,(OriginFault,OriginIO,SshFailure)) else 'fixture check failed'
+                      print(f'FAIL {label}: {reason}', flush=True)
 
               try:
                   with contextlib.ExitStack() as stack:
